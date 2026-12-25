@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-12-24
+
 ### Changed
 - A flag the command does not have is now an error. `db query <id> --filters …`
   used to return every row, and `page create … --file notes.md` an empty page.
@@ -71,6 +73,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   aliased `--profile` wins. Global flags may come before the command.
 
 ## [0.1.5] — 2026-08-16
+
+Never published to npm; everything below is included in 0.2.0.
 
 ### Changed
 - CSV output no longer rewrites cells that a spreadsheet might evaluate as a
