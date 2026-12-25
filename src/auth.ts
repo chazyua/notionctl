@@ -225,9 +225,10 @@ export async function loadToken(): Promise<LoadedToken> {
     );
   }
 
-  assertSendable(parsed.token, path);
-  warnIfBadTokenFormat(parsed.token);
-  return { token: parsed.token, source: AuthSource.CONFIG_FILE };
+  const token = parsed.token.trim();
+  assertSendable(token, path);
+  warnIfBadTokenFormat(token);
+  return { token, source: AuthSource.CONFIG_FILE };
 }
 
 export async function saveToken(token: string): Promise<void> {

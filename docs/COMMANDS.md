@@ -71,8 +71,9 @@ notionctl page update <id> --title "New Title" --from body.md
 
 Existing blocks are deleted and replaced with the new content. Blocks Markdown
 cannot recreate — sub-pages, databases, synced blocks and the like — are left in
-place, together with the toggle or column around them, and named on stderr. The
-same goes for `page sync`.
+place, together with the toggle or column around them, and named on stderr. Text
+that sat next to a sub-page inside a toggle is written to a second toggle of the
+same name, below. The same goes for `page sync`.
 
 A leading `# H1` becomes the page's title. The exception is a file made from a
 database row by `page get` or `db row get`: it already carries the row's name in
@@ -89,6 +90,8 @@ notionctl page sync ./prd.md --force           # Override drift protection
 ```
 
 The file's YAML front-matter tracks `notion_id`, `notion_hash` (SHA-256), and `notion_synced_at`. If someone edits the page in Notion after your last sync, notionctl refuses to overwrite unless `--force` is passed. The rest of the front-matter, comments included, is left exactly as you wrote it.
+
+Only the content below the front-matter is compared. After changing just `title:` or a row's properties there, `page sync` reports no changes; use `page update --title` or `db row update --prop` instead.
 
 ### page open
 
@@ -146,7 +149,7 @@ notionctl page delete <id> --yes
 
 ## Databases (8 commands)
 
-`<id>` is a database or one of its data sources (what `search --type db` prints).
+`<id>` is a database or one of its data sources (what `search --type db` prints). For a database with several data sources, pass the one you mean: a database id uses its first.
 
 ### db create
 

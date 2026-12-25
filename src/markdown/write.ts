@@ -1170,9 +1170,13 @@ function buildListTree(
  * importing process.stderr directly. Tests leave it unset so test
  * output stays clean.
  */
-let warnHandler: ((msg: string) => void) | null = null;
-export function setMarkdownWarnHandler(fn: ((msg: string) => void) | null): void {
+type WarnHandler = ((msg: string) => void) | null;
+let warnHandler: WarnHandler = null;
+/** Returns the handler it replaces. */
+export function setMarkdownWarnHandler(fn: WarnHandler): WarnHandler {
+  const previous = warnHandler;
   warnHandler = fn;
+  return previous;
 }
 
 const LIST_TYPE_TO_BLOCK_TYPE = {

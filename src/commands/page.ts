@@ -16,12 +16,13 @@ import { classifySyncState, computeContentHash, SyncState, RESERVED_FRONTMATTER_
 import { notionRequest, appendBlocksChunked, splitForCreate } from "../http.js";
 import { blocksToMarkdown, markdownToBlocks, splitLongText, MEDIA_TYPES } from "../markdown/index.js";
 import type { Block, RichText } from "../markdown/index.js";
+import { setMarkdownWarnHandler } from "../markdown/write.js";
 import { writeKey } from "../properties/parse.js";
 import { renderProperty } from "../properties/render.js";
 import { completeProperties } from "../properties/complete.js";
 import { stringifyYaml, type YamlObject } from "../utils/yaml.js";
 import { resolvePageId, parseFlags, getBooleanFlag, fetchWith404Hint, readStdinBounded, readFileText, rejectExtraPositionals, resolveDatabase } from "./shared.js";
-import { fetchBlockTree, isLiveReference, planRemoval, writableRichText } from "../blocks.js";
+import { fetchBlockTree, isLiveReference, planRemoval, writableRichText, type RemovalPlan } from "../blocks.js";
 
 import { NotionCliError, ErrorCode, stripControlChars } from "../errors.js";
 import { renderJson, chooseFormat, isStdoutTty, type Format } from "../output.js";
@@ -315,17 +316,17 @@ function carriesRowName(page: PageObject, frontmatter: Record<string, unknown>):
 async function replaceContent(
   action: string,
   pageId: string,
-  existing: Block[],
+  { remove, kept, retained, remains }: RemovalPlan,
   newBlocks: Block[],
   finish: string,
-): Promise<{ deleted: number }> {
-  const { remove, kept, retained } = await planRemoval(existing);
+): Promise<{ deleted: number; appended: number }> {
   warnAboutDestructiveReplace(action, remove);
   warnAboutPreservedReferences(action, kept, retained);
+  const fresh = withoutRepeats(newBlocks, remains);
   let deleted = 0;
   let written = false;
   try {
-    await appendBlocksChunked(pageId, newBlocks);
+    await appendBlocksChunked(pageId, fresh);
     written = true;
     for (const b of remove) {
       await notionRequest("DELETE", `/blocks/${b.id}`);
@@ -341,7 +342,28 @@ async function replaceContent(
       cause: err,
     });
   }
-  return { deleted };
+  return { deleted, appended: fresh.length };
+}
+
+/**
+ * Leave out new blocks that only repeat what stays on the page. A file from
+ * `page get` shows the toggle around a sub-page like any other toggle, so every
+ * get-edit-sync round added one more empty copy of it.
+ */
+function withoutRepeats(blocks: Block[], remains: Block[]): Block[] {
+  // Silent: what this would warn about was already said for the file itself.
+  const handler = setMarkdownWarnHandler(null);
+  let present: string[];
+  try {
+    present = markdownToBlocks(blocksToMarkdown(remains)).map((b) => JSON.stringify(b));
+  } finally {
+    setMarkdownWarnHandler(handler);
+  }
+  return blocks.filter((block) => {
+    const at = present.indexOf(JSON.stringify(block));
+    if (at !== -1) present.splice(at, 1);
+    return at === -1;
+  });
 }
 
 export async function pageCreateCommand(ctx: { args: string[] }): Promise<string> {
@@ -498,13 +520,14 @@ export async function pageUpdateCommand(ctx: { args: string[] }): Promise<string
   // Read the current blocks before anything is written, so a replace that
   // would empty the page is refused while the page is still untouched — the
   // title included.
-  let existing: { results: Block[] } | null = null;
+  let plan: RemovalPlan | null = null;
   if (newBlocks !== null) {
-    existing = await fetchWith404Hint(
+    const existing = await fetchWith404Hint(
       () => notionRequest<{ results: Block[] }>("GET", `/blocks/${id}/children`),
       `Page ${id}`,
     );
     assertReplacementNotEmpty("page update", existing.results, newBlocks, flags);
+    plan = await planRemoval(existing.results);
   }
 
   if (resolvedTitle) {
@@ -513,13 +536,13 @@ export async function pageUpdateCommand(ctx: { args: string[] }): Promise<string
     result["title"] = resolvedTitle;
   }
 
-  if (newBlocks !== null && existing !== null) {
-    const { deleted } = await replaceContent(
-      "page update", id, existing.results, newBlocks,
+  if (newBlocks !== null && plan !== null) {
+    const { deleted, appended } = await replaceContent(
+      "page update", id, plan, newBlocks,
       "Run the same command again to finish: it replaces everything on the page.",
     );
     result["deletedBlocks"] = deleted;
-    result["appendedBlocks"] = newBlocks.length;
+    result["appendedBlocks"] = appended;
   }
 
   return renderJson(result);
@@ -617,7 +640,7 @@ export async function pageDuplicateCommand(ctx: { args: string[] }): Promise<str
       for (const key of ["rich_text", "caption"]) {
         if (Array.isArray(cleaned[key])) cleaned[key] = writableRichText(cleaned[key]);
       }
-      if (typeKey === "table_row") cleaned.cells = cleaned.cells.map(writableRichText);
+      if (typeKey === "table_row") cleaned.cells = cleaned.cells.map((cell: RichText[]) => writableRichText(cell));
       // Present on read, refused on create.
       if (typeKey === "table") delete cleaned.merged_cells;
       if (cleaned.icon?.type === "file") delete cleaned.icon;
@@ -994,7 +1017,7 @@ export async function pageFindReplaceCommand(ctx: { args: string[] }): Promise<s
   if (title) {
     const { newRuns, count } = replaceInRichText(title.runs, findStr, replaceStr);
     if (count > 0) {
-      await write(`/pages/${id}`, { properties: { [title.key]: { title: writableRichText(newRuns) } } });
+      await write(`/pages/${id}`, { properties: { [title.key]: { title: writableRichText(newRuns, true) } } });
       matchCount += count;
       titleUpdated = true;
     }
@@ -1014,7 +1037,7 @@ export async function pageFindReplaceCommand(ctx: { args: string[] }): Promise<s
 
       const { newRuns, count } = replaceInRichText(richText, findStr, replaceStr);
       if (count > 0) {
-        await write(`/blocks/${block.id}`, { [typeKey]: { rich_text: writableRichText(newRuns) } });
+        await write(`/blocks/${block.id}`, { [typeKey]: { rich_text: writableRichText(newRuns, true) } });
         matchCount += count;
         blockCount++;
       }
@@ -1398,6 +1421,7 @@ export async function pageSyncCommand(ctx: { args: string[] }): Promise<string> 
     }
     const newBlocks = markdownToBlocks(syncBody);
     assertReplacementNotEmpty("page sync", existing.results, newBlocks, flags);
+    const plan = await planRemoval(existing.results);
     // Only PATCH the title when the file explicitly specifies one (via
     // frontmatter `title:` or a leading `# H1`). Otherwise, a DB row or
     // regular page keeps its existing name — otherwise files without a
@@ -1408,7 +1432,7 @@ export async function pageSyncCommand(ctx: { args: string[] }): Promise<string> 
       });
     }
     await replaceContent(
-      "page sync", pageId, existing.results, newBlocks,
+      "page sync", pageId, plan, newBlocks,
       "Run page sync again with --force to finish: it replaces everything on the page. Without --force it reports drift, because this run already changed the page.",
     );
     await atomicWriteFile(target, updateSyncKeys(raw, {

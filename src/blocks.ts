@@ -77,19 +77,31 @@ export function isLiveReference(block: Block): boolean {
   return !REBUILDABLE_TYPES.has(block.type);
 }
 
+export interface RemovalPlan {
+  remove: Block[];
+  /** Blocks to preserve, wherever they sit. */
+  kept: Block[];
+  /** How many containers stay because of what is in them. */
+  retained: number;
+  /** What the page holds once `remove` is gone, nested in `_children`. */
+  remains: Block[];
+}
+
 /**
  * Work out how to remove a block without taking a preserved one with it.
  * Deleting a container deletes its whole subtree, so a sub-page inside a toggle
  * was trashed even though a top-level one was carefully kept. A container that
  * holds something to preserve stays, and only the rest of its content goes.
  */
-export async function planRemoval(blocks: Block[]): Promise<{ remove: Block[]; kept: Block[]; retained: number }> {
+export async function planRemoval(blocks: Block[]): Promise<RemovalPlan> {
   const remove: Block[] = [];
   const kept: Block[] = [];
+  const remains: Block[] = [];
   let retained = 0;
   for (const block of blocks) {
     if (isLiveReference(block)) {
       kept.push(block);
+      remains.push(block);
       continue;
     }
     // A table holds only rows, so there is nothing to look for in one.
@@ -100,12 +112,13 @@ export async function planRemoval(blocks: Block[]): Promise<{ remove: Block[]; k
         remove.push(...inner.remove);
         kept.push(...inner.kept);
         retained += inner.retained + 1;
+        remains.push({ ...block, _children: inner.remains } as Block);
         continue;
       }
     }
     remove.push(block);
   }
-  return { remove, kept, retained };
+  return { remove, kept, retained, remains };
 }
 
 /**
@@ -114,16 +127,17 @@ export async function planRemoval(blocks: Block[]): Promise<{ remove: Block[]; k
  * sending those is rejected — which failed the whole block, or the whole page.
  * And runs written in 2000-character pieces come back joined into one.
  */
-export function writableRichText<T extends { type: string }>(runs: T[]): T[] {
+export function writableRichText<T extends { type: string }>(runs: T[], inPlace = false): T[] {
   const writable = runs.map((run) => {
     if (run.type !== "mention") return run;
     const { mention, annotations, plain_text, href } = run as unknown as Extract<RichText, { type: "mention" }>;
     const kind = mention.type as string;
     const value = (mention as unknown as Record<string, { id?: string }>)[kind];
-    const target = kind === "date" ? value
-      : ["user", "page", "database"].includes(kind) && value?.id ? { id: value.id }
+    const target = value?.id ? { id: value.id }
+      // Only a block that is already in a template may hold a template mention.
+      : kind === "date" || (inPlace && kind === "template_mention") ? value
       : undefined;
-    // Link previews and the like exist only on the way out; keep text and link.
+    // Link previews and link mentions exist only on the way out; keep text and link.
     if (target === undefined) {
       return { type: "text", text: { content: plain_text, link: href ? { url: href } : null }, annotations, plain_text, href };
     }

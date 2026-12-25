@@ -113,6 +113,9 @@ Comprehensive test scenarios for notionctl. Use this for manual dogfooding, regr
 - [M] `--title "New"` updates only the title
 - [M] Both `--title` and `--from` together updates both
 - [M] All existing blocks are replaced with new content
+- [A] A sub-page or synced block stays, also inside a toggle, list, quote or
+      callout, and repeated get → edit → sync adds no further copies around it
+- [A] Nothing is written, the title included, when a block cannot be read first
 - [M] H1 in file used as title when `--title` not provided
 - [M] `--dry-run` shows block count without modifying
 - [M] No flags produces USAGE error

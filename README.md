@@ -12,7 +12,7 @@
 npm install -g notionctl
 ```
 
-Requires Node 18+.
+Requires Node 18+. Tested on macOS and Linux. Windows is untested: use `NOTION_TOKEN` there, as the permission check on a stored token is expected to refuse it.
 
 ## Quick Start
 
@@ -226,7 +226,7 @@ author as untrusted input, the same as any other file.
 
 ## Testing
 
-1072 automated tests. Zero test framework dependencies (uses Node.js built-in `node:test`).
+Over 1,200 automated tests. Zero test framework dependencies (uses Node.js built-in `node:test`).
 
 ```sh
 npm test                    # Full suite

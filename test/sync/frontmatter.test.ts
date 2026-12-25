@@ -38,7 +38,7 @@ describe("updateSyncKeys", () => {
   });
 
   it("replaces, adds and removes only its own keys", () => {
-    const raw = "a: 1.10 # why\nnotion_hash: old\nnotion_id: x\nb: [1,  2]";
+    const raw = "a: 1.10 # why\nnotion_hash: old\n\"notion_id\": x\nb: [1,  2]";
     assert.equal(
       updateSyncKeys(raw, { notion_id: "y", notion_synced_at: "t" }, "Body"),
       "---\na: 1.10 # why\nnotion_id: y\nb: [1,  2]\nnotion_synced_at: t\n---\n\nBody",

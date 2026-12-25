@@ -81,6 +81,7 @@ describe("tables", () => {
   });
   it("a sentence with a pipe is not a table", () => {
     assert.deepEqual(read("this | that\n\nnext"), ["paragraph: this | that", "paragraph: next"]);
+    assert.deepEqual(read("a | b | c\n--- | ---").some((line) => line.startsWith("table")), false, "a separator for another number of columns");
   });
 });
 
@@ -97,6 +98,7 @@ describe("lists, dividers and toggles", () => {
   });
   it("* [ ] and + [x] to-dos", () => assert.deepEqual(read("* [ ] a\n+ [x] b"), ["to_do: a", "to_do: b"]));
   it("spaced dividers", () => assert.deepEqual(read("* * *\n\n- - -"), ["divider", "divider"]));
+  it("a spaced divider ends the list above it", () => assert.deepEqual(read("- a\n* * *\n- b"), ["bulleted_list_item: a", "divider", "bulleted_list_item: b"]));
   it("a bullet that says --- stays a bullet", () => assert.deepEqual(read("- ---"), ["bulleted_list_item: ---"]));
   it("<details open>", () => {
     assert.deepEqual(read("<details open><summary>S</summary>\n\nbody\n\n</details>"), ["toggle: S", "  paragraph: body"]);

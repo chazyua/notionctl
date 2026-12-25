@@ -124,7 +124,9 @@ describe("mistakes stop the command before anything is sent", () => {
     ["an unquoted comment", ["comment", "add", ID, "--text", "hello", "world"], /Unexpected argument: world/],
     ["several files", ["file", "upload", "a.png", "b.png"], /one file at a time, got 2/],
     ["an empty --parent for a file", ["file", "upload", "package.json", "--parent", ""], /Could not parse Notion ID/],
-    ["an unknown verb", ["page", "fetch", ID], /Unknown page verb: fetch/],
+    ["an unknown verb", ["page", "fetch", ID], /Unknown page verb: fetch[^]*notionctl --help/],
+    ["a mistyped flag of db row", ["db", "row", "update", ID, "--props", "Name=x"], /Unknown flag for 'db row update': --props[^]*--prop-json/],
+    ["a flag before the command and text after --", ["--yes", "page", "get", "--", "--yes"], /Could not parse Notion ID or URL: --yes/],
   ];
   for (const [name, args, message] of cases) {
     it(name, async () => {
@@ -139,5 +141,11 @@ describe("mistakes stop the command before anything is sent", () => {
     assert.doesNotThrow(() => JSON.parse(stdout), stdout);
     const { stderr } = await runCli(["--profile", "one", "user", "me", "--profile", "bad/name"], env);
     assert.match(stderr, /bad\/name/);
+  });
+
+  it("an empty NOTION_PROFILE means the default profile", async () => {
+    const { code, stdout } = await runCli(["auth", "set", "--dry-run"], { ...env, NOTION_PROFILE: "" });
+    assert.equal(code, 0);
+    assert.match(JSON.parse(stdout).path, /[\\/]config\.json$/);
   });
 });

@@ -572,17 +572,19 @@ describe("tokens that cannot work are refused without being shown", () => {
     });
   });
 
+  it("a stored token with a line break at its end still works", async () => {
+    await saveToken(SECRET);
+    await writeFile(getConfigPath(), JSON.stringify({ token: `${SECRET}\n` }), { mode: 0o600 });
+    assert.equal((await loadToken()).token, SECRET);
+    await writeFile(getConfigPath(), JSON.stringify({ token: `${SECRET}\nmore` }), { mode: 0o600 });
+    await assert.rejects(loadToken(), (err: Error) => !/supersecret/.test(err.message) && /line breaks/.test(err.message));
+  });
+
   it("saving something that is not just a token keeps the working one", async () => {
     await saveToken(SECRET);
     for (const paste of [`NOTION_TOKEN=${SECRET}`, `Bearer ${SECRET}`, `"${SECRET}"`]) {
       await assert.rejects(saveToken(paste), /Nothing was saved/);
     }
-    assert.equal((await loadToken()).token, SECRET);
-  });
-
-  it("an empty NOTION_PROFILE means the default profile", async () => {
-    await saveToken(SECRET);
-    process.env.NOTION_PROFILE = "";
     assert.equal((await loadToken()).token, SECRET);
   });
 

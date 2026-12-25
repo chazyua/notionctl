@@ -680,6 +680,16 @@ describe("exchangeOAuthCode respects timeout", () => {
     assert.ok(capturedSignal, "AbortSignal must be passed to fetch");
     assert.equal(capturedSignal!.aborted, false, "signal should not be aborted on success");
   });
+
+  it("names the cause of a failed connection, and a proxy's HTML page", async () => {
+    const { exchangeOAuthCode } = await import("../src/http.js");
+    const exchange = () => exchangeOAuthCode("cid", "csecret", "code123", "http://localhost:9876/callback");
+    const is = (message: RegExp) => (err: NotionCliError) => err.code === ErrorCode.NETWORK_ERROR && message.test(err.message);
+    globalThis.fetch = (async () => { throw new TypeError("fetch failed", { cause: new Error("ENOTFOUND") }); }) as typeof fetch;
+    await assert.rejects(exchange(), is(/ENOTFOUND/));
+    globalThis.fetch = (async () => new Response("<html>", { status: 200 })) as typeof fetch;
+    await assert.rejects(exchange(), is(/non-JSON/));
+  });
 });
 
 describe("http.ts pagination — cursors go where the request reads them", () => {

@@ -5,10 +5,10 @@ import { writeFile, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
-  dbQueryCommand, dbRowCreateCommand, dbRowUpdateCommand, dbSchemaCommand, dbUpdateCommand, parseSimpleFilter,
+  dbCreateCommand, dbQueryCommand, dbRowCreateCommand, dbRowUpdateCommand, dbSchemaCommand, dbUpdateCommand, parseSimpleFilter,
 } from "../../src/commands/db.js";
 import { NotionCliError, ErrorCode } from "../../src/errors.js";
-import { FakeNotion, DB, DS } from "../fake-notion.js";
+import { FakeNotion, DB, DS, PARENT } from "../fake-notion.js";
 
 const SCHEMA = {
   Name: { id: "title", type: "title" },
@@ -117,6 +117,26 @@ describe("db row create / update", () => {
 
     await n.run(() => dbRowUpdateCommand({ args: [JSON.parse(result).id, "--prop", "title=Prof"] }));
     assert.deepEqual(Object.keys(n.calls.at(-1)!.body.properties), ["t%3Ax"]);
+  });
+
+  it("reads the columns of the data source the row is in, not the first one", async () => {
+    const OTHER = "88888888-8888-8888-8888-888888888888";
+    const ROW = "66666666-6666-6666-6666-666666666666";
+    const n = fake();
+    n.addPage(ROW, { type: "data_source_id", data_source_id: OTHER, database_id: DB }, "Row");
+    const handle = n.handle.bind(n);
+    n.handle = (method, path, query, body) => (path === `/data_sources/${OTHER}`
+      ? [200, { id: OTHER, properties: { Score: { id: "sc", type: "number" } } }]
+      : handle(method, path, query, body));
+    await n.run(() => dbRowUpdateCommand({ args: [ROW, "--prop", "Score=5"] }));
+    assert.deepEqual(n.calls.at(-1)!.body.properties, { Score: { number: 5 } });
+  });
+
+  it("refuses an empty --prop-json or --schema-json", async () => {
+    const n = fake();
+    await assert.rejects(n.run(() => dbRowCreateCommand({ args: [DB, "--prop", "Name=x", "--prop-json", ""] })), is(ErrorCode.USAGE, /--prop-json/));
+    await assert.rejects(n.run(() => dbCreateCommand({ args: ["--parent", PARENT, "--title", "x", "--schema-json", ""] })), is(ErrorCode.USAGE, /--schema-json/));
+    assert.deepEqual(n.writes(), []);
   });
 
   it("creates a row whose body needs several requests", async () => {

@@ -443,5 +443,24 @@ describe("rejectUnknownFlags", () => {
     rejectUnknownFlags("db query", ["id", "--filter", "A=1", "--filter", "B=2", "--sort", "A", "--format", "json", "--quiet"]);
     rejectUnknownFlags("page delete", ["id", "--yes", "--dry-run"]);
   });
+  it("accepts every flag the documentation gives a command", () => {
+    const documented: Record<string, string[]> = {
+      "search": ["type"], "api": ["body"],
+      "page get": ["format"], "page create": ["parent", "title", "from"], "page append": ["from"],
+      "page update": ["title", "from", "force"], "page sync": ["parent", "force"],
+      "page find-replace": ["find", "replace"], "page duplicate": ["parent", "title"], "page move": ["to"], "page delete": ["yes"],
+      "db create": ["parent", "title", "prop", "schema-json"],
+      "db update": ["title", "add-prop", "remove-prop", "rename-prop", "schema-json"],
+      "db query": ["filter", "filter-json", "sort"],
+      "db row create": ["prop", "prop-json", "from"], "db row update": ["prop", "prop-json"], "db row delete": ["yes"],
+      "block children": ["recursive"], "block append": ["from", "after"], "block update": ["prop-json"],
+      "file upload": ["parent"], "comment add": ["text"], "auth login": ["client-id", "client-secret", "port"],
+    };
+    for (const [command, flags] of Object.entries(documented)) {
+      for (const flag of [...flags, "dry-run", "format", "verbose", "quiet", "debug", "no-color"]) {
+        assert.doesNotThrow(() => rejectUnknownFlags(command, [`--${flag}=x`]), `${command} --${flag}`);
+      }
+    }
+  });
   it("does not read flags after --", () => rejectUnknownFlags("search", ["--", "--filters"]));
 });

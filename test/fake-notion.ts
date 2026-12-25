@@ -102,6 +102,7 @@ export class FakeNotion {
       for (const cell of data.cells ?? []) runs.push(...cell);
       if (runs.some((r) => r.type === "text" && r.text.content.length > 2000)) return "text.content.length should be <= 2000";
       if (runs.some((r) => r.mention?.user?.name)) return "mention.user.name should be not present";
+      if (runs.some((r) => r.mention?.template_mention)) return "Template mentions cannot be created outside of templates.";
       if (data.merged_cells !== undefined) return "merged_cells should be not present";
       const kids = (data.children ?? []) as Json[];
       if (b.type === "table" && kids.length === 0) return "table.children should be defined";
