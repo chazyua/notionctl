@@ -114,3 +114,30 @@ describe("dispatch --help and --version flags", () => {
     assert.doesNotMatch(stderr, /Unknown verb: undefined/);
   });
 });
+
+describe("mistakes stop the command before anything is sent", () => {
+  const ID = "1".repeat(32);
+  const env = { NOTION_TOKEN: "ntn_notarealtoken", XDG_CONFIG_HOME: "/nonexistent-nctl" };
+  const cases: Array<[string, string[], RegExp]> = [
+    ["a mistyped flag", ["db", "query", ID, "--filters", "Status=Done"], /Unknown flag for 'db query': --filters/],
+    ["a flag of another command", ["page", "create", "--parent", ID, "--title", "x", "--file", "notes.md"], /Unknown flag for 'page create': --file/],
+    ["an unquoted comment", ["comment", "add", ID, "--text", "hello", "world"], /Unexpected argument: world/],
+    ["several files", ["file", "upload", "a.png", "b.png"], /one file at a time, got 2/],
+    ["an empty --parent for a file", ["file", "upload", "package.json", "--parent", ""], /Could not parse Notion ID/],
+    ["an unknown verb", ["page", "fetch", ID], /Unknown page verb: fetch/],
+  ];
+  for (const [name, args, message] of cases) {
+    it(name, async () => {
+      const { code, stdout, stderr } = await runCli(args, env);
+      assert.equal(code, 2, stdout);
+      assert.match(stderr, message);
+    });
+  }
+
+  it("global flags may come first, and the last --profile wins", async () => {
+    const { stdout } = await runCli(["--format", "json", "--profile", "one", "auth", "list", "--profile", "two"], env);
+    assert.doesNotThrow(() => JSON.parse(stdout), stdout);
+    const { stderr } = await runCli(["--profile", "one", "user", "me", "--profile", "bad/name"], env);
+    assert.match(stderr, /bad\/name/);
+  });
+});

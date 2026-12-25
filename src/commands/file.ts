@@ -150,7 +150,18 @@ export async function fileUploadCommand(ctx: { args: string[] }): Promise<string
       "Usage: notionctl file upload <path> [--parent <page-id>]",
     );
   }
+  // `file upload *.png` hands over every match; only the first was uploaded.
+  if (positional.length > 1) {
+    throw new NotionCliError(
+      ErrorCode.USAGE,
+      `file upload takes one file at a time, got ${positional.length}: ${positional.join(", ")}`,
+      { suggestions: ["Run it once per file, e.g. for f in *.png; do notionctl file upload \"$f\" --parent <page-id>; done"] },
+    );
+  }
   const filePath = positional[0]!;
+  // Before anything is sent: a bad --parent used to surface only once the file
+  // was uploaded, and an empty one (an unset variable) never did.
+  const parentId = flags.has("parent") ? resolvePageId(flags.get("parent")!) : undefined;
   const originalName = basename(filePath);
 
   // Verify file exists and check size
@@ -238,7 +249,7 @@ export async function fileUploadCommand(ctx: { args: string[] }): Promise<string
       uploadName,
       contentType,
       sizeBytes: fileSize,
-      parent: flags.get("parent") ?? null,
+      parent: parentId ?? null,
       ...(fallback ? { fallback: true } : {}),
     });
   }
@@ -256,9 +267,7 @@ export async function fileUploadCommand(ctx: { args: string[] }): Promise<string
   };
 
   // If --parent is provided, create a block on that page referencing the file
-  const parent = flags.get("parent");
-  if (parent) {
-    const parentId = resolvePageId(parent);
+  if (parentId) {
     const isImage = IMAGE_TYPES.has(contentType);
     const blockType = isImage ? "image" : "file";
     const blockBody: Record<string, unknown> = {

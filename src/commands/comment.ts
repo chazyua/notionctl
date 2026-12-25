@@ -1,6 +1,6 @@
 import { notionRequest } from "../http.js";
 import { markdownToRichText } from "../markdown/index.js";
-import { resolvePageId, parseFlags, getBooleanFlag, fetchWith404Hint } from "./shared.js";
+import { resolvePageId, parseFlags, getBooleanFlag, fetchWith404Hint, rejectExtraPositionals } from "./shared.js";
 import { NotionCliError, ErrorCode } from "../errors.js";
 import { renderJson, renderTable, renderCsv, chooseFormat, isStdoutTty, type Format } from "../output.js";
 
@@ -9,6 +9,7 @@ export async function commentListCommand(ctx: { args: string[] }): Promise<strin
   if (positional.length === 0) {
     throw new NotionCliError(ErrorCode.USAGE, "Usage: notionctl comment list <page-id>");
   }
+  rejectExtraPositionals(positional, 1);
   const id = resolvePageId(positional[0]!);
   const res = await fetchWith404Hint(
     () => notionRequest<{ results: Array<{ id: string; created_time: string; rich_text: Array<{ plain_text: string }>; created_by: { id: string } }> }>("GET", `/comments?block_id=${encodeURIComponent(id)}`),
@@ -40,6 +41,7 @@ export async function commentAddCommand(ctx: { args: string[] }): Promise<string
   if (positional.length === 0) {
     throw new NotionCliError(ErrorCode.USAGE, "Usage: notionctl comment add <page-id> --text \"...\"");
   }
+  rejectExtraPositionals(positional, 1);
   const id = resolvePageId(positional[0]!);
   const text = flags.get("text");
   if (!text) {

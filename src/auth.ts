@@ -76,7 +76,8 @@ export function setActiveProfile(name: string): void {
 }
 
 function resolveProfile(): string | undefined {
-  const name = activeProfile ?? process.env[PROFILE_ENV_VAR] ?? undefined;
+  // `||`: an exported but empty NOTION_PROFILE means no profile, not one named "".
+  const name = activeProfile ?? (process.env[PROFILE_ENV_VAR] || undefined);
   if (name !== undefined) assertUsableProfileName(name);
   return name;
 }
@@ -120,10 +121,26 @@ function warnIfBadTokenFormat(token: string): void {
   }
 }
 
+/**
+ * Refuse a token that cannot be sent as a header. fetch() rejects one holding a
+ * line break by quoting the whole header value in its error, which printed the
+ * token in clear — so it must never get that far. The message names the source
+ * and never the value.
+ */
+function assertSendable(token: string, source: string): void {
+  if (/^[\x21-\x7e]+$/.test(token)) return;
+  throw new NotionCliError(
+    ErrorCode.AUTH_INVALID,
+    `The token in ${source} contains spaces, line breaks or other characters a Notion token never has.`,
+    { suggestions: ["Copy it again from your integration's settings in Notion, on its own and in one piece."] },
+  );
+}
+
 export async function loadToken(): Promise<LoadedToken> {
   // 1) environment variable takes precedence
-  const envToken = process.env[ENV_VAR];
+  const envToken = process.env[ENV_VAR]?.trim();
   if (envToken && envToken.length > 0) {
+    assertSendable(envToken, ENV_VAR);
     warnIfBadTokenFormat(envToken);
     return { token: envToken, source: AuthSource.ENV };
   }
@@ -208,6 +225,7 @@ export async function loadToken(): Promise<LoadedToken> {
     );
   }
 
+  assertSendable(parsed.token, path);
   warnIfBadTokenFormat(parsed.token);
   return { token: parsed.token, source: AuthSource.CONFIG_FILE };
 }
@@ -215,6 +233,15 @@ export async function loadToken(): Promise<LoadedToken> {
 export async function saveToken(token: string): Promise<void> {
   if (!token || typeof token !== "string" || token.trim().length === 0) {
     throw new NotionCliError(ErrorCode.USAGE, "Refusing to save empty token");
+  }
+  // Saving replaces the stored token, so a paste that is plainly something else
+  // — a .env line, a header, a quoted value — must not destroy a working one.
+  if (/[^\x21-\x7e]|[="'`:]/.test(token)) {
+    throw new NotionCliError(
+      ErrorCode.USAGE,
+      "That is not just a token — it contains spaces, quotes, '=' or ':'. Nothing was saved.",
+      { suggestions: ["Pass only the token itself (ntn_...), without NOTION_TOKEN=, 'Bearer' or quotes."] },
+    );
   }
   warnIfBadTokenFormat(token);
 
@@ -247,7 +274,13 @@ export async function saveToken(token: string): Promise<void> {
   }
 }
 
-export async function clearToken(): Promise<void> {
-  const path = getConfigPath();
-  await rm(path, { force: true });
+/** Returns whether there was a stored token to remove. */
+export async function clearToken(): Promise<boolean> {
+  try {
+    await rm(getConfigPath());
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw err;
+  }
 }

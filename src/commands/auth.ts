@@ -77,9 +77,12 @@ export async function authStatusCommand(ctx: { args: string[] }): Promise<Comman
   } catch (err) {
     // The JSON keeps its shape; only the exit code changes, so
     // `notionctl auth status || notionctl auth login` works as written.
+    // 3 means the token does not work. Being offline or rate limited says
+    // nothing about the token, so those keep their own codes.
+    const code = err instanceof NotionCliError ? err.exitCode : EXIT_CODES.AUTH;
     return {
-      output: renderJson({ valid: false, error: (err as Error).message }),
-      exitCode: EXIT_CODES.AUTH,
+      output: scrub(renderJson({ valid: false, error: (err as Error).message })),
+      exitCode: code,
     };
   }
 }
@@ -107,6 +110,7 @@ export async function authDoctorCommand(ctx: { args: string[] }): Promise<Comman
     throw new NotionCliError(ErrorCode.USAGE, "auth doctor supports --format json or table.");
   }
   const checks: Array<{ check: string; status: "pass" | "fail" | "warn"; detail: string }> = [];
+  let tokenAtFault = false;
 
   // 1. Token source
   let tokenSource: AuthSource | null = null;
@@ -119,6 +123,7 @@ export async function authDoctorCommand(ctx: { args: string[] }): Promise<Comman
       detail: `Source: ${loaded.source === AuthSource.ENV ? "NOTION_TOKEN env var" : getConfigPath()}`,
     });
   } catch (err) {
+    tokenAtFault = true;
     checks.push({
       check: "Token configured",
       status: "fail",
@@ -137,8 +142,9 @@ export async function authDoctorCommand(ctx: { args: string[] }): Promise<Comman
     try {
       const st = await stat(getConfigPath());
       const mode = st.mode & 0o777;
-      if (mode === 0o600) {
-        checks.push({ check: "Config file permissions", status: "pass", detail: "mode 0600" });
+      // Same test loadToken() applies: stricter than 0600 is fine.
+      if ((mode & 0o077) === 0) {
+        checks.push({ check: "Config file permissions", status: "pass", detail: `mode 0${mode.toString(8)}` });
       } else {
         checks.push({
           check: "Config file permissions",
@@ -182,7 +188,7 @@ export async function authDoctorCommand(ctx: { args: string[] }): Promise<Comman
   if (tokenSource === AuthSource.ENV) {
     try {
       const mode = (await stat(getConfigPath())).mode & 0o777;
-      if (mode !== 0o600) {
+      if ((mode & 0o077) !== 0) {
         checks.push({
           check: "Config file permissions",
           status: "warn",
@@ -213,6 +219,7 @@ export async function authDoctorCommand(ctx: { args: string[] }): Promise<Comman
       });
     } catch (err) {
       const code = err instanceof NotionCliError ? err.code : "UNKNOWN";
+      if (code === ErrorCode.AUTH_INVALID) tokenAtFault = true;
       checks.push({
         check: "API reachable",
         status: "fail",
@@ -266,7 +273,7 @@ export async function authDoctorCommand(ctx: { args: string[] }): Promise<Comman
   lines.push("");
   lines.push(`${passed} passed, ${failed} failed, ${warned} warnings`);
 
-  if (failed > 0) {
+  if (tokenAtFault) {
     lines.push("Run 'notionctl auth set' to configure a valid token.");
   }
 
@@ -312,7 +319,9 @@ export async function authClearCommand(ctx: { args: string[] }): Promise<string>
   if (getBooleanFlag(flags, "dry-run")) {
     return renderJson({ action: "auth clear", wouldClear: true });
   }
-  await clearToken();
+  if (!await clearToken()) {
+    return renderJson({ cleared: false, path: getConfigPath(), message: "No stored token there — nothing to clear. 'notionctl auth list' shows the profiles you have." });
+  }
   // NOTION_TOKEN outranks the config file, so with it exported the user is
   // still fully authenticated after this. Reporting a bare `cleared: true`
   // read as "logged out" when it wasn't.
@@ -373,7 +382,7 @@ export async function authLoginCommand(ctx: { args: string[] }): Promise<string>
   }
 
   const port = flags.has("port") ? Number(flags.get("port")) : DEFAULT_OAUTH_PORT;
-  if (!Number.isFinite(port) || port < 1 || port > 65535) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new NotionCliError(ErrorCode.USAGE, `Invalid port: ${flags.get("port")}`);
   }
 

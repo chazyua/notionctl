@@ -20,7 +20,9 @@ import { setActiveProfile } from "./auth.js";
 import { setMarkdownWarnHandler } from "./markdown/write.js";
 import { setTokenizerWarnHandler } from "./markdown/tokenizer.js";
 import { setDebugMode, setVerboseMode, setQuietMode, isVerboseMode, getRequestCount } from "./http.js";
-import { BOOLEAN_FLAGS, type CommandResult } from "./commands/shared.js";
+import { BOOLEAN_FLAGS, getBooleanFlag, parseFlags, rejectUnknownFlags, type CommandResult } from "./commands/shared.js";
+
+const HELP_HINT = { suggestions: ["Run 'notionctl --help' to see every command."] };
 
 type CommandHandler = (ctx: { args: string[] }) => Promise<CommandResult>;
 
@@ -45,7 +47,7 @@ async function loadCommand(noun: string, verb: string | undefined): Promise<Comm
         case "delete": return mod.pageDeleteCommand;
         case "sync": return mod.pageSyncCommand;
         default:
-          throw new NotionCliError(ErrorCode.USAGE, `Unknown page verb: ${verb}`);
+          throw new NotionCliError(ErrorCode.USAGE, `Unknown page verb: ${verb}`, HELP_HINT);
       }
     }
     case "db": {
@@ -68,12 +70,12 @@ async function loadCommand(noun: string, verb: string | undefined): Promise<Comm
               default:
                 throw new NotionCliError(ErrorCode.USAGE, sub === undefined
                   ? "Usage: notionctl db row <get|create|update|delete> [args...]"
-                  : `Unknown db row verb: ${sub}`);
+                  : `Unknown db row verb: ${sub}`, HELP_HINT);
             }
           };
         }
         default:
-          throw new NotionCliError(ErrorCode.USAGE, `Unknown db verb: ${verb}`);
+          throw new NotionCliError(ErrorCode.USAGE, `Unknown db verb: ${verb}`, HELP_HINT);
       }
     }
     case "block": {
@@ -85,7 +87,7 @@ async function loadCommand(noun: string, verb: string | undefined): Promise<Comm
         case "update": return mod.blockUpdateCommand;
         case "delete": return mod.blockDeleteCommand;
         default:
-          throw new NotionCliError(ErrorCode.USAGE, `Unknown block verb: ${verb}`);
+          throw new NotionCliError(ErrorCode.USAGE, `Unknown block verb: ${verb}`, HELP_HINT);
       }
     }
     case "file": {
@@ -93,7 +95,7 @@ async function loadCommand(noun: string, verb: string | undefined): Promise<Comm
       switch (verb) {
         case "upload": return mod.fileUploadCommand;
         default:
-          throw new NotionCliError(ErrorCode.USAGE, `Unknown file verb: ${verb}`);
+          throw new NotionCliError(ErrorCode.USAGE, `Unknown file verb: ${verb}`, HELP_HINT);
       }
     }
     case "comment": {
@@ -102,7 +104,7 @@ async function loadCommand(noun: string, verb: string | undefined): Promise<Comm
         case "list": return mod.commentListCommand;
         case "add": return mod.commentAddCommand;
         default:
-          throw new NotionCliError(ErrorCode.USAGE, `Unknown comment verb: ${verb}`);
+          throw new NotionCliError(ErrorCode.USAGE, `Unknown comment verb: ${verb}`, HELP_HINT);
       }
     }
     case "user": {
@@ -111,7 +113,7 @@ async function loadCommand(noun: string, verb: string | undefined): Promise<Comm
         case "list": return mod.userListCommand;
         case "me": return mod.userMeCommand;
         default:
-          throw new NotionCliError(ErrorCode.USAGE, `Unknown user verb: ${verb}`);
+          throw new NotionCliError(ErrorCode.USAGE, `Unknown user verb: ${verb}`, HELP_HINT);
       }
     }
     case "auth": {
@@ -124,11 +126,11 @@ async function loadCommand(noun: string, verb: string | undefined): Promise<Comm
         case "list": return mod.authListCommand;
         case "clear": return mod.authClearCommand;
         default:
-          throw new NotionCliError(ErrorCode.USAGE, `Unknown auth verb: ${verb}`);
+          throw new NotionCliError(ErrorCode.USAGE, `Unknown auth verb: ${verb}`, HELP_HINT);
       }
     }
     default:
-      throw new NotionCliError(ErrorCode.USAGE, `Unknown command: ${noun}`);
+      throw new NotionCliError(ErrorCode.USAGE, `Unknown command: ${noun}`, HELP_HINT);
   }
 }
 
@@ -256,8 +258,17 @@ async function main(): Promise<void> {
   // otherwise consume `--dry-run` as the profile name and silently strip the
   // safety flag the user typed, turning a preview into a real write. Mirrors
   // the same guard parseFlags applies to every other value-taking flag.
-  const profileSpaceIdx = argv.indexOf("--profile");
-  if (profileSpaceIdx !== -1) {
+  //
+  // Every occurrence, last one winning: with `--profile work` in a shell alias,
+  // a second one typed by hand was ignored and the write went to `work`.
+  for (;;) {
+    const profileSpaceIdx = argv.findIndex((a) => a === "--profile" || a.startsWith("--profile="));
+    if (profileSpaceIdx === -1) break;
+    if (argv[profileSpaceIdx] !== "--profile") {
+      setActiveProfile(argv[profileSpaceIdx]!.slice("--profile=".length));
+      argv.splice(profileSpaceIdx, 1);
+      continue;
+    }
     const value = argv[profileSpaceIdx + 1];
     if (value === undefined || value.startsWith("--")) {
       throw new NotionCliError(
@@ -267,13 +278,20 @@ async function main(): Promise<void> {
     }
     setActiveProfile(value);
     argv.splice(profileSpaceIdx, 2);
-  } else {
-    const profileEqIdx = argv.findIndex((a) => a.startsWith("--profile="));
-    if (profileEqIdx !== -1) {
-      setActiveProfile(argv[profileEqIdx]!.slice("--profile=".length));
-      argv.splice(profileEqIdx, 1);
-    }
   }
+
+  // Global flags may come before the noun too. Move them behind it, ahead of
+  // any `--`, so there is one place that reads them.
+  const leading: string[] = [];
+  while (argv[0]?.startsWith("--") && argv[0] !== "--" && !["--help", "--version"].includes(argv[0])) {
+    const flag = argv.shift()!;
+    leading.push(flag);
+    const takesValue = !flag.includes("=") && !BOOLEAN_FLAGS.has(flag.slice(2));
+    if (takesValue && argv.length > 0) leading.push(argv.shift()!);
+  }
+  const terminator = argv.indexOf("--");
+  argv.splice(terminator === -1 ? argv.length : terminator, 0, ...leading);
+  if (argv.length === leading.length) await exitAfter(process.stdout, printHelp(), 0);
 
   // `--help`/`--version` are accepted in a bounded head window (positions
   // 0 and 1) so a `--help` or `-v` buried inside a command's flag values
@@ -319,11 +337,17 @@ async function main(): Promise<void> {
   }
   const rest = restArgv;
 
-  // Activate --verbose / --debug before dispatch. They stay in rest so
-  // parseFlags inside each command can also see them (they're boolean flags).
-  if (rest.includes("--verbose")) setVerboseMode(true);
-  if (rest.includes("--debug")) setDebugMode(true);
-  const quiet = rest.includes("--quiet");
+  const handler = await loadCommand(noun, verb);
+  const isRow = noun === "db" && verb === "row";
+  const command = [noun, verb, isRow ? rest[0] : undefined].filter(Boolean).join(" ");
+  rejectUnknownFlags(command, rest);
+
+  // Activate --verbose / --debug before dispatch, in either spelling
+  // (`--verbose` or `--verbose=true`).
+  const { flags } = parseFlags(rest);
+  if (getBooleanFlag(flags, "verbose")) setVerboseMode(true);
+  if (getBooleanFlag(flags, "debug")) setDebugMode(true);
+  const quiet = getBooleanFlag(flags, "quiet");
   if (quiet) {
     setMarkdownWarnHandler(null);
     setTokenizerWarnHandler(null);
@@ -333,7 +357,6 @@ async function main(): Promise<void> {
     setQuietMode(true);
   }
 
-  const handler = await loadCommand(noun, verb);
   const result = await handler({ args: rest });
   const { output, exitCode } = typeof result === "string" ? { output: result, exitCode: 0 } : result;
   if (output && output.length > 0) {

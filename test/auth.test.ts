@@ -538,3 +538,57 @@ describe("auth doctor — diagnostics that used to be unreachable or blank", () 
     }
   });
 });
+
+describe("tokens that cannot work are refused without being shown", () => {
+  let home: string;
+  const saved = { xdg: process.env.XDG_CONFIG_HOME, token: process.env.NOTION_TOKEN, profile: process.env.NOTION_PROFILE };
+  const restore = (name: string, value: string | undefined): void => {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  };
+  before(async () => {
+    home = await mkdtemp(join(tmpdir(), "notionctl-token-"));
+    process.env.XDG_CONFIG_HOME = home;
+    delete process.env.NOTION_TOKEN;
+  });
+  after(async () => {
+    restore("XDG_CONFIG_HOME", saved.xdg);
+    restore("NOTION_TOKEN", saved.token);
+    restore("NOTION_PROFILE", saved.profile);
+    await rm(home, { recursive: true, force: true });
+  });
+  beforeEach(() => { delete process.env.NOTION_TOKEN; delete process.env.NOTION_PROFILE; });
+
+  const SECRET = "ntn_supersecretvalue";
+
+  it("NOTION_TOKEN: trims the ends, refuses a line break inside", async () => {
+    process.env.NOTION_TOKEN = ` ${SECRET}\n`;
+    assert.equal((await loadToken()).token, SECRET);
+    process.env.NOTION_TOKEN = `${SECRET}\nmore`;
+    await assert.rejects(loadToken(), (err: Error) => {
+      assert.doesNotMatch(err.message, /supersecret/);
+      assert.match(err.message, /NOTION_TOKEN/);
+      return true;
+    });
+  });
+
+  it("saving something that is not just a token keeps the working one", async () => {
+    await saveToken(SECRET);
+    for (const paste of [`NOTION_TOKEN=${SECRET}`, `Bearer ${SECRET}`, `"${SECRET}"`]) {
+      await assert.rejects(saveToken(paste), /Nothing was saved/);
+    }
+    assert.equal((await loadToken()).token, SECRET);
+  });
+
+  it("an empty NOTION_PROFILE means the default profile", async () => {
+    await saveToken(SECRET);
+    process.env.NOTION_PROFILE = "";
+    assert.equal((await loadToken()).token, SECRET);
+  });
+
+  it("clearToken says whether there was anything to clear", async () => {
+    await saveToken(SECRET);
+    assert.equal(await clearToken(), true);
+    assert.equal(await clearToken(), false);
+  });
+});

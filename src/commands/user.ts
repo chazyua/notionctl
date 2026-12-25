@@ -1,10 +1,11 @@
 import { notionRequest } from "../http.js";
 import { renderJson, renderTable, renderCsv, chooseFormat, isStdoutTty, type Format } from "../output.js";
-import { parseFlags } from "./shared.js";
+import { parseFlags, rejectExtraPositionals } from "./shared.js";
 import { NotionCliError, ErrorCode } from "../errors.js";
 
 export async function userListCommand(ctx: { args: string[] }): Promise<string> {
-  const { flags } = parseFlags(ctx.args);
+  const { flags, positional } = parseFlags(ctx.args);
+  rejectExtraPositionals(positional, 0);
   const res = await notionRequest<{ results: Array<{ id: string; name?: string; type?: string }> }>("GET", "/users");
   const format = chooseFormat(flags.get("format") as Format | undefined, {
     isTty: isStdoutTty(),
@@ -23,7 +24,8 @@ export async function userListCommand(ctx: { args: string[] }): Promise<string> 
 }
 
 export async function userMeCommand(ctx: { args: string[] }): Promise<string> {
-  const { flags } = parseFlags(ctx.args);
+  const { flags, positional } = parseFlags(ctx.args);
+  rejectExtraPositionals(positional, 0);
   const me = await notionRequest<{ id: string; name?: string; type?: string }>("GET", "/users/me");
   const format = chooseFormat(flags.get("format") as Format | undefined, {
     isTty: isStdoutTty(),
