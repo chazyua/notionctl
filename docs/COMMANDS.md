@@ -2,7 +2,9 @@
 
 Complete reference for all 39 notionctl commands.
 
-**Conventions:** All IDs accept Notion URLs, hyphenated UUIDs, or compact hex. All write commands support `--dry-run`. Output defaults to human-friendly in a TTY, JSON when piped. Override with `--format md|json|table|csv`.
+**Conventions:** All IDs accept Notion URLs, hyphenated UUIDs, or compact hex. All write commands support `--dry-run`. Output defaults to human-friendly in a TTY, JSON when piped. Override with `--format md|json|table|csv`. A flag the command does not have is an error, not ignored.
+
+For `block` commands, a link copied with Notion's "Copy link to block" means that block; everywhere else it means the page.
 
 ---
 
@@ -19,7 +21,7 @@ Complete reference for all 39 notionctl commands.
 notionctl whoami
 notionctl search "Q2 Roadmap" --type page
 notionctl resolve "https://notion.so/My-Page-abc123..."
-notionctl api POST /databases/<id>/query --body @filter.json
+notionctl api POST /data_sources/<id>/query --body @filter.json
 ```
 
 ---
@@ -67,7 +69,14 @@ notionctl page update <id> --title "New Title"
 notionctl page update <id> --title "New Title" --from body.md
 ```
 
-Existing blocks are deleted and replaced with the new content.
+Existing blocks are deleted and replaced with the new content. Blocks Markdown
+cannot recreate — sub-pages, databases, synced blocks and the like — are left in
+place, together with the toggle or column around them, and named on stderr. The
+same goes for `page sync`.
+
+A leading `# H1` becomes the page's title. The exception is a file made from a
+database row by `page get` or `db row get`: it already carries the row's name in
+its front-matter, so the H1 stays in the content.
 
 ### page sync
 
@@ -79,7 +88,7 @@ notionctl page sync ./prd.md                   # Subsequent syncs (updates)
 notionctl page sync ./prd.md --force           # Override drift protection
 ```
 
-The file's YAML front-matter tracks `notion_id`, `notion_hash` (SHA-256), and `notion_synced_at`. If someone edits the page in Notion after your last sync, notionctl refuses to overwrite unless `--force` is passed.
+The file's YAML front-matter tracks `notion_id`, `notion_hash` (SHA-256), and `notion_synced_at`. If someone edits the page in Notion after your last sync, notionctl refuses to overwrite unless `--force` is passed. The rest of the front-matter, comments included, is left exactly as you wrote it.
 
 ### page open
 
@@ -102,7 +111,7 @@ Operates on paragraphs, headings, lists, to-dos, quotes, callouts, and toggles. 
 
 ### page duplicate
 
-Deep-copy a page (content + nested blocks) to a new location.
+Deep-copy a page (content + nested blocks) to a new location. Sub-pages, databases, synced blocks and uploaded files are skipped with a warning.
 
 ```sh
 notionctl page duplicate <id>
@@ -111,7 +120,7 @@ notionctl page duplicate <id> --parent <new-parent> --title "Copy of PRD"
 
 ### page move
 
-Move a page to a new parent.
+Move a page to a new parent page or database.
 
 ```sh
 notionctl page move <id> --to <new-parent-id>
@@ -136,6 +145,8 @@ notionctl page delete <id> --yes
 ---
 
 ## Databases (8 commands)
+
+`<id>` is a database or one of its data sources (what `search --type db` prints).
 
 ### db create
 
@@ -168,6 +179,9 @@ requires `--yes`. This covers `--remove-prop` and any `null` value passed via
 refused and nothing is written. `--title`, `--add-prop`, and `--rename-prop`
 need no confirmation.
 
+`--add-prop` refuses a column that already exists, since Notion would change its
+type and empty it. `--remove-prop` and `--rename-prop` refuse one that does not.
+
 ### db query
 
 Query rows with an ergonomic filter DSL.
@@ -178,6 +192,10 @@ notionctl db query <id> --filter "Status=Done" --sort "Date:desc"
 notionctl db query <id> --filter "Priority=P0" --filter "Due<=2026-04-15"
 notionctl db query <id> --filter-json @complex-filter.json
 ```
+
+A filter needs a value: `Status=` is an error, because Notion would answer it with
+every row. For rows where a property is empty use
+`--filter-json '{"property":"Status","select":{"is_empty":true}}'`.
 
 Repeated `--filter` flags are ANDed. `--filter` and `--filter-json` cannot be
 combined — pick one. Results are paginated automatically up to 100 pages
@@ -206,7 +224,7 @@ notionctl db schema <id> --format json
 
 ### db row get
 
-Read a single database row as Markdown with property front-matter.
+Read a single database row as Markdown with property front-matter, in the form `page sync` accepts.
 
 ```sh
 notionctl db row get <page-id>
@@ -242,21 +260,19 @@ notionctl db row update <page-id> --prop "Points="          # empty value clears
 | date | a date, or `start..end` | `--prop "Due=2026-04-15"` |
 | people | `user:<id>`, comma-separated for several | `--prop "Assignee=user:<id>,user:<id>"` |
 | relation | `page:<id>`, comma-separated for several | `--prop "Blocks=page:<id>,page:<id>"` |
-| files | `url:<https-url>` | `--prop "Spec=url:https://example.com/a.pdf"` |
+| files | `url:<https-url>`, comma-separated for several | `--prop "Spec=url:https://example.com/a.pdf"` |
 
 `people` and `relation` take ids, not names — `notionctl user list` prints user
 ids — a page's id, not its URL. Square brackets are optional:
 `[user:a, user:b]` and `user:a,user:b` mean the same thing. Wrap a value
 containing a comma in quotes.
 
-An empty value clears `number`, `select`, `status`, `date`, `people`, `relation`
-and `multi_select` — `--prop "Assignee="` removes everyone, `--prop "Points="`
-clears the number. `title`, `rich_text`, `url`, `email` and `phone_number` accept
-an empty value and store it as empty; `checkbox` and `files` have no empty form
-and report an error.
+An empty value clears the property — `--prop "Assignee="` removes everyone,
+`--prop "Points="` clears the number. Only `checkbox` has no empty form and
+reports an error.
 
-Quote a value that contains a comma. Quoting each item of a list separately
-(`"user:a","user:b"`) works too.
+Quote a list item that contains a comma: `--prop 'Tags="Bug, Regression",Docs'`.
+A quote counts only around a whole item, so `Bob's, Ann's` needs none.
 
 ### db row delete
 
@@ -320,7 +336,7 @@ notionctl block delete <id> --yes
 
 ### file upload
 
-Upload a file to Notion's CDN. Optionally attach it to a page.
+Upload one file to Notion's CDN. Optionally attach it to a page.
 
 ```sh
 notionctl file upload ./screenshot.png --parent <page-id>
@@ -386,7 +402,8 @@ notionctl auth status || notionctl auth login
 ```
 
 Exits 0 when the token works and 3 when it does not, so it can gate a login in a
-script. The JSON always reports `valid`.
+script. Being offline or rate limited says nothing about the token and exits with
+that error's own code. The JSON always reports `valid`.
 
 ### auth doctor
 
@@ -423,6 +440,8 @@ precedence and you remain authenticated — the command warns when that applies.
 
 ## Global Flags
 
+These go anywhere on the line, before the command included. If `--profile` is given twice, the last one counts.
+
 | Flag | Description |
 |------|-------------|
 | `--format md\|json\|table\|csv` | Override output format |
@@ -449,7 +468,16 @@ notionctl's Markdown engine handles bidirectional conversion:
 
 **Read (Notion to Markdown):** headings, paragraphs, bullet/numbered/to-do lists (nested), code blocks (with language), tables, quotes, callouts, toggles, dividers, images, bookmarks, bold, italic, strikethrough, inline code, links.
 
-**Write (Markdown to Notion):** headings (H1-H3, ATX `#` or setext `===`/`---`), paragraphs, bullet/numbered/to-do lists (nested via 2-space indent), code blocks, tables, blockquotes, dividers, images, bold, italic, strikethrough, inline code, links.
+**Write (Markdown to Notion):** headings (H1-H4, ATX `#` or setext `===`/`---`; H5 and H6 become H4), paragraphs, bullet/numbered/to-do lists (nested via 2-space indent), code blocks, tables, blockquotes, dividers, images, bold, italic, strikethrough, inline code, links.
+
+**What is lost.** Text colour, highlight and underline have no Markdown form, so
+replacing a page that uses them drops them (with a warning). Columns are written
+one after the other. An image must have an `http(s)` address; a local path is
+reported and left out — upload it with `file upload`.
+
+**Large documents.** Tables, lists, code blocks and paragraphs beyond Notion's
+per-request limits are written in several requests. If one fails, the error says
+how much is already on the page.
 
 **Reading from stdin.** Commands taking `--from` read stdin when the flag is
 omitted and stdin is not a terminal. After ten seconds with nothing arriving the

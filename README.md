@@ -153,7 +153,7 @@ Any Notion REST endpoint, with the CLI's auth and retry behavior:
 
 ```sh
 notionctl api GET /users/me
-notionctl api POST /databases/<id>/query --body @filter.json
+notionctl api POST /data_sources/<id>/query --body @filter.json
 ```
 
 Reads and idempotent writes retry on transient failures. Endpoints that create

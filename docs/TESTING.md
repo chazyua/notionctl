@@ -47,7 +47,7 @@ Comprehensive test scenarios for notionctl. Use this for manual dogfooding, regr
 
 ### 1.5 Auth Doctor
 - [M] Reports token source (env var vs config file)
-- [M] Reports config file permissions (pass/fail for 0600)
+- [M] Reports config file permissions (fails when group or others have access)
 - [A] A config file with the wrong permissions is reported on its own line, with
       the chmod command, even though the token itself failed to load
 - [A] A failing page-access check names the cause rather than saying only that
@@ -360,7 +360,7 @@ Comprehensive test scenarios for notionctl. Use this for manual dogfooding, regr
 ## 9. Markdown Engine
 
 ### 9.1 Read: Notion to Markdown
-- [A] Paragraphs, headings (H1-H3), bold, italic, strikethrough, inline code, links
+- [A] Paragraphs, headings (H1-H4), bold, italic, strikethrough, inline code, links
 - [A] Bullet lists, numbered lists, to-do lists (checked/unchecked)
 - [A] Nested lists at 1, 2, and 3 levels with correct indentation
 - [A] A list item's non-list children (paragraphs, code) are indented to the item's

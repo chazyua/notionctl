@@ -7,6 +7,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- A flag the command does not have is now an error. `db query <id> --filters …`
+  used to return every row, and `page create … --file notes.md` an empty page.
+- `####` is written as a Notion H4 instead of H3; H5 and H6 become H4.
+- `1) item` starts a numbered list, and `- - -` is a divider, as on GitHub.
+- `auth status` exits 3 only when the token is at fault, not when offline.
+- `db row get` prints the sync hash and timestamp, like `page get`.
+
+### Fixed
+
+**Content destruction**
+- `page update` and `page sync` trashed sub-pages that sat inside a toggle or
+  column, and deleted synced blocks. Anything Markdown cannot recreate now stays.
+- `block delete` with a link copied from a block trashed the whole page.
+- `db update --add-prop` on an existing column changed its type and emptied it in
+  every row. It is refused, as are changes to a column that does not exist.
+- Syncing a database row's file renamed the row to the first heading in it and
+  removed that heading. Writing a text column named `title` renamed the row too.
+- A relation with more than 25 entries was read as 25, and writing it back
+  deleted the rest.
+- Asterisks and underscores that are not formatting (`src/**/*.ts`, `**kwargs`,
+  `2 ** 8`, `_next/`) were removed and turned the rest of the paragraph bold or
+  italic.
+- `page sync` rewrote the user's own front-matter: `1.10` became `1.1`, `01234`
+  became `1234`, and comments were dropped. It also replaced a symlink with a copy.
+- `auth clear` said "cleared" when nothing was stored, and `auth set` replaced a
+  working token with a pasted `NOTION_TOKEN=…` line.
+
+**Documents Notion refused**
+- Code blocks and property values over 2000 characters, tables over 100 rows,
+  lists with over 100 sub-items, paragraphs with over 100 formatting changes and
+  requests over 1000 blocks are now split up instead of failing.
+- `page duplicate` failed on tables, mentions, long code and deep nesting, and
+  skipped columns. `page move` failed for databases.
+- `page find-replace` failed on a block with 50 matches or a mention in it.
+- Clearing a `url`, `email` or `phone_number` was rejected.
+
+**Wrong or missing results**
+- `--filter "Status="` (an unset variable) and `--filter-json ""` returned every
+  row. Both are refused.
+- Tables with `|--|`, `| - |` or no outer pipes, tables right under a paragraph,
+  lists inside toggles inside lists, `<details open>`, `* [ ]` to-dos, formatting
+  inside link labels, and code blocks marked `tsx`, `jsonc`, `console` or
+  `js title="…"` were misread.
+- Files with Windows line endings created pages called "Untitled", and a file
+  starting with a blank line showed as changed on every sync.
+- Database commands accept a data source id, which is what `search` prints, and
+  links in the `app.notion.com/p/…` form are understood everywhere.
+- Lists passed to `--prop` keep apostrophes (`Bob's, Ann's`) and take several files.
+- `api POST` without a body returned the first page over and over.
+- `file upload *.png` uploaded only the first file, and `comment add … --text
+  hello world` posted only "hello". Both are refused with a hint.
+- An image with a local path was dropped without a word; it is now reported.
+
+**Errors and sign-in**
+- `auth status` printed a token in clear when it had a line break in it.
+- An interrupted replace, append or find-replace says what is already written.
+- Network errors name their cause, and a rejected token points to `auth set`.
+- An empty `NOTION_PROFILE` means the default profile, and `--profile` after an
+  aliased `--profile` wins. Global flags may come before the command.
+
 ## [0.1.5] — 2026-08-16
 
 ### Changed
