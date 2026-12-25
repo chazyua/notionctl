@@ -47,6 +47,9 @@ export function richTextToMarkdown(inputRuns: RichText[]): string {
   const scope = runs
     .map((r) => (r.type === "text" && !r.annotations.code ? r.text.content : ""))
     .join("");
+  // The markers this function adds are not in `scope`, and a literal `*` can
+  // pair with one of them: `2*3, see **notes**` came back italic.
+  const hasMarkers = runs.some((r) => r.annotations.bold || r.annotations.italic);
   let out = "";
   const openStack: MarkerKey[] = [];
   // Track whether italic was opened with _ or * so we close with the same char.
@@ -110,7 +113,7 @@ export function richTextToMarkdown(inputRuns: RichText[]): string {
     // Guard against intraword underscore: if italic just closed with `_` and
     // the next content starts with a word char, switch the already-emitted `_`
     // to `*`. This handles the close side; the open side uses italicChar above.
-    const content = runContent(run, scope);
+    const content = runContent(run, scope, hasMarkers);
     const firstContentChar = hasLink ? "[" : (content[0] ?? "");
     if (
       out.length >= 2 &&
@@ -382,7 +385,7 @@ function hasEmphasisUnderscore(s: string): boolean {
 /** True when at least one asterisk could trigger emphasis (not purely between alphanums). */
 /**
  * Whether any `*` in the text would be read back as emphasis, and so has to be
- * escaped. This must stay in step with `isAsteriskEmphasis` — when the two
+ * escaped. This must stay in step with `canDelimit` — when the two
  * disagreed, one direction lost an annotation and the other lost the literal
  * asterisks from text such as `5*x*2`.
  */
@@ -436,12 +439,11 @@ function codeSpan(content: string): string {
   return `${fence}${pad}${content}${pad}${fence}`;
 }
 
-function runContent(run: RichText, scope: string = ""): string {
+function runContent(run: RichText, scope: string = "", lineHasMarkers = false): string {
   if (run.type === "text") {
     // Code content is literal, but the delimiter has to be sized to it.
     if (run.annotations.code) return codeSpan(run.text.content);
-    const inEmphasis = run.annotations.bold || run.annotations.italic;
-    return escapeMarkdownContent(run.text.content, inEmphasis, scope || run.text.content);
+    return escapeMarkdownContent(run.text.content, lineHasMarkers, scope || run.text.content);
   }
   if (run.type === "equation") return `$${run.equation.expression}$`;
   if (run.type === "mention") {
@@ -470,19 +472,14 @@ function runContent(run: RichText, scope: string = ""): string {
 /**
  * Write path: Markdown inline → Notion rich-text runs.
  *
- * Hand-written character-by-character scanner. No regex. Maintains a
- * stack of currently-open annotations and emits a new run every time
- * the annotation set changes or a link boundary is crossed.
+ * Two passes. `scanInline` cuts the text into literal text, finished runs
+ * (code, equations, mentions, links) and delimiter runs of `*`, `_` or `~`.
+ * `markdownToRichText` then walks those with the set of open annotations.
  *
- * Handles (in priority order):
- *   - `...`  inline code (opaque — no annotation nesting inside)
- *   - **...** bold
- *   - _..._  italic (we prefer underscore to avoid ambiguity with *)
- *   - ~~...~~ strikethrough
- *   - [text](url) link
+ * A delimiter opens only when something later in the text closes it, so that
+ * `src/**\/*.ts`, `**kwargs`, `2 ** 8` and `_next/` stay as they are.
  *
  * Escapes: a backslash before any marker character treats it literally.
- * Unmatched markers are emitted as literal text (forgiving parser).
  */
 
 interface ScannerState {
@@ -492,24 +489,31 @@ interface ScannerState {
   code: boolean;
 }
 
+const PLAIN: ScannerState = { bold: false, italic: false, strikethrough: false, code: false };
+
+interface Delimiter {
+  kind: "delimiter";
+  char: "*" | "_" | "~";
+  length: number;
+  /** Characters either side of the run; empty at the ends of the text. */
+  prev: string;
+  next: string;
+}
+
+type InlineToken = { kind: "text"; text: string } | { kind: "runs"; runs: RichText[] } | Delimiter;
+
 export { unescapeLabel };
 
-export function markdownToRichText(md: string): RichText[] {
-  if (md.length === 0) return [];
-
-  const runs: RichText[] = [];
-  const state: ScannerState = {
-    bold: false,
-    italic: false,
-    strikethrough: false,
-    code: false,
-  };
+function scanInline(md: string, inLabel: boolean): InlineToken[] {
+  const tokens: InlineToken[] = [];
   let buffer = "";
-
   const flush = (): void => {
-    if (buffer.length === 0) return;
-    runs.push(makeRun(buffer, state, null));
+    if (buffer.length > 0) tokens.push({ kind: "text", text: buffer });
     buffer = "";
+  };
+  const pushRuns = (...runs: RichText[]): void => {
+    flush();
+    tokens.push({ kind: "runs", runs });
   };
 
   let i = 0;
@@ -540,15 +544,14 @@ export function markdownToRichText(md: string): RichText[] {
       if (end !== -1 && end > i + 1 && !/\s/.test(md[end - 1]!)) {
         const afterClose = md[end + 1];
         if (afterClose === undefined || !/[A-Za-z0-9]/.test(afterClose)) {
-          flush();
           const expr = md.slice(i + 1, end);
-          runs.push({
+          pushRuns({
             type: "equation",
             equation: { expression: expr },
             annotations: { ...DEFAULT_ANNOTATIONS },
             plain_text: `$${expr}$`,
             href: null,
-          } as unknown as RichText);
+          });
           i = end + 1;
           continue;
         }
@@ -561,19 +564,13 @@ export function markdownToRichText(md: string): RichText[] {
       const close = md.indexOf(">", i + 1);
       const dm = close === -1 ? null : DATE_MENTION_RE.exec(md.slice(i + 1, close));
       if (dm) {
-        flush();
-        runs.push({
+        pushRuns({
           type: "mention",
           mention: { type: "date", date: { start: dm[1]!, end: dm[2] ?? null, time_zone: null } },
-          annotations: {
-            ...DEFAULT_ANNOTATIONS,
-            bold: state.bold,
-            italic: state.italic,
-            strikethrough: state.strikethrough,
-          },
+          annotations: { ...DEFAULT_ANNOTATIONS },
           plain_text: md.slice(i + 1, close),
           href: null,
-        } as unknown as RichText);
+        });
         i = close + 1;
         continue;
       }
@@ -590,97 +587,228 @@ export function markdownToRichText(md: string): RichText[] {
         i += openLen;
         continue;
       }
-      flush();
       let inner = md.slice(i + openLen, end);
       // CommonMark strips one space from each end when both are spaces and the
       // content is not all spaces — exactly the pair codeSpan() adds.
       if (inner.length >= 2 && inner.startsWith(" ") && inner.endsWith(" ") && inner.trim().length > 0) {
         inner = inner.slice(1, -1);
       }
-      runs.push(makeRun(inner, { ...state, code: true }, null));
+      pushRuns(makeRun(inner, { ...PLAIN, code: true }, null));
       i = end + openLen;
-      continue;
-    }
-
-    // Bold **
-    if (c === "*" && next === "*") {
-      flush();
-      state.bold = !state.bold;
-      i += 2;
-      continue;
-    }
-
-    // Italic * (single asterisk — checked after ** so bold is consumed first).
-    // Pragmatic rule: a lone * toggles italic only when it sits at a word
-    // boundary or inside an existing bold span. This preserves literals like
-    // "2*3", "*.md", and "$5 * $10" without requiring escapes, while still
-    // parsing proper "*word*" emphasis and "**word*italic***" nesting.
-    if (c === "*" && isAsteriskEmphasis(md, i, state)) {
-      flush();
-      state.italic = !state.italic;
-      i += 1;
-      continue;
-    }
-    if (c === "*") {
-      // Not an emphasis delimiter — treat as literal text.
-      buffer += c;
-      i++;
-      continue;
-    }
-
-    // Strikethrough ~~
-    if (c === "~" && next === "~") {
-      flush();
-      state.strikethrough = !state.strikethrough;
-      i += 2;
-      continue;
-    }
-
-    // Italic _ — only when not surrounded by word characters (CommonMark intraword rule)
-    if (c === "_" && !isIntraword(md, i)) {
-      flush();
-      state.italic = !state.italic;
-      i += 1;
       continue;
     }
 
     // Link [text](url) — CommonMark also supports [text](url "title") where
     // the title is surrounded by double-quotes, single-quotes, or parens.
     // Notion's API doesn't have a title field on links, so we strip it.
-    if (c === "[") {
-      flush();
-      const linkEnd = findLinkEnd(md, i);
+    // Inside a label, an image (a README badge) contributes its alt text.
+    const linkAt = inLabel && c === "!" && next === "[" ? i + 1 : i;
+    if (md[linkAt] === "[") {
+      const linkEnd = findLinkEnd(md, linkAt);
       if (linkEnd !== null) {
-        const labelStart = i + 1;
-        const labelEnd = linkEnd.labelEnd;
-        const urlStart = linkEnd.urlStart;
-        const urlEnd = linkEnd.urlEnd;
-        const label = unescapeLabel(md.slice(labelStart, labelEnd));
-        const url = stripLinkTitle(md.slice(urlStart, urlEnd));
-        if (url.length > 0 && !isAllowedLinkUrl(url) && warnHandler) {
+        const rawLabel = md.slice(linkAt + 1, linkEnd.labelEnd);
+        const label = unescapeLabel(rawLabel);
+        const url = stripLinkTitle(md.slice(linkEnd.urlStart, linkEnd.urlEnd));
+        if (url.length > 0 && !isAllowedLinkUrl(url) && warnHandler && !inLabel) {
           warnHandler(
-            `notionctl: link URL '${url}' has an unsupported scheme — kept label '${label}' as plain text. Notion accepts: https, http, mailto, tel, notion, ftp, sms.`,
+            `notionctl: link URL '${url}' is not one Notion accepts — kept label '${label}' as plain text. It takes complete URLs starting with https, http, mailto, tel, notion, ftp or sms.`,
           );
         }
-        runs.push(makeMentionRun(url, label, state) ?? makeRun(label, state, url));
-        i = urlEnd + 1;
+        const mention = makeMentionRun(url, label);
+        // The label is Markdown too: a linked `code` name kept its backticks
+        // as text, and each sync wrote them into the page.
+        if (mention) pushRuns(mention);
+        // An empty label would leave nothing to click; show the address.
+        else pushRuns(...parseInline(rawLabel || (isAllowedLinkUrl(url) ? url : ""), true).map((run) => (inLabel ? run : withLink(run, url))));
+        i = linkEnd.urlEnd + 1;
         continue;
       }
+    }
+
+    if (c === "*" || c === "_" || c === "~") {
+      let length = 1;
+      while (md[i + length] === c) length++;
+      flush();
+      tokens.push({ kind: "delimiter", char: c, length, prev: md[i - 1] ?? "", next: md[i + length] ?? "" });
+      i += length;
+      continue;
     }
 
     buffer += c;
     i++;
   }
-
   flush();
+  return tokens;
+}
 
-  // If the entire input was consumed by unmatched markers with no actual text
-  // content, emit the raw input as literal text rather than returning empty.
-  if (runs.length === 0 && md.length > 0) {
-    runs.push(makeRun(md, { bold: false, italic: false, strikethrough: false, code: false }, null));
+function isBlank(c: string): boolean {
+  return c === "" || /\s/.test(c);
+}
+
+/**
+ * Whether a delimiter run can open or close emphasis, judged by its neighbours.
+ *
+ * More permissive than CommonMark on purpose: `page get` writes an annotation
+ * exactly as wide as the run it covers, so `**bold **text` — space inside the
+ * markers — is something existing files contain and has to keep parsing.
+ * `strong` is the two-character form, otherwise the one-character one.
+ */
+function canDelimit(d: Delimiter, role: "open" | "close", strong: boolean, inBold: boolean): boolean {
+  const { char, prev, next } = d;
+  if (isBlank(prev) && isBlank(next)) return false;
+  if (char === "~") return true;
+  if (char === "_") {
+    if (/\w/.test(prev) && /\w/.test(next)) return false;
+    if (!strong) return true;
+    return role === "open" ? !isBlank(next) && !/\w/.test(prev) : !isBlank(prev) && !/\w/.test(next);
+  }
+  // A path glob: `src/**\/*.ts`.
+  if (strong) return !(prev === "/" && next === "/");
+  if (role === "close") return inBold || (!isBlank(prev) && !/[([{]/.test(prev));
+  // `*.md`, `/*` and `$5 * $10` are not emphasis; words, quotes, brackets and
+  // code are what an author puts in italics.
+  if (inBold) return !isBlank(next);
+  // Nor is `2*(a+b)*3`, where the marker sits between a word and a bracket.
+  if (/[A-Za-z0-9]/.test(prev) && !/[\p{L}\p{N}]/u.test(next)) return false;
+  return /[\p{L}\p{N}\p{Extended_Pictographic}"'“‘«(\[`#@$<&¿¡]/u.test(next);
+}
+
+/** Notion rejects a rich_text array longer than this. */
+export const MAX_RUNS = 100;
+
+export function markdownToRichText(md: string): RichText[] {
+  const runs = parseInline(md, false);
+  if (runs.length <= MAX_RUNS) return runs;
+  // Only reached where the text cannot be divided over several blocks (a table
+  // cell, a list item). Failing the whole document is worse than losing the
+  // formatting at the end of one entry.
+  warnHandler?.(
+    `notionctl: a single block has ${runs.length} differently formatted pieces and Notion allows ${MAX_RUNS} — the end of it is written without formatting.`,
+  );
+  const tail = runs.slice(MAX_RUNS - 10).map((r) => (r.type === "text" ? r.text.content : r.plain_text)).join("");
+  return [...runs.slice(0, MAX_RUNS - 10), ...splitLongRuns([makeRun(tail, PLAIN, null)])];
+}
+
+/** Every run in the text, however many there are. */
+export function parseInline(md: string, inLabel = false): RichText[] {
+  if (md.length === 0) return [];
+  const tokens = scanInline(md, inLabel);
+
+  // Where the last possible closer of each kind sits. An opener with nothing
+  // after it to close it is literal text.
+  const lastCloser = new Map<string, number>();
+  tokens.forEach((t, idx) => {
+    if (t.kind !== "delimiter" || t.length > 3) return;
+    for (const strong of [false, true]) {
+      if (hasPart(t, strong) && canDelimit(t, "close", strong, false)) lastCloser.set(`${t.char}${strong}`, idx);
+    }
+    // Inside bold the rule for closing `*` is looser; see canDelimit.
+    if (hasPart(t, false) && canDelimit(t, "close", false, true)) lastCloser.set(`${t.char}inBold`, idx);
+  });
+
+  // The nearest opener takes the closer: in `2*3, see *this*` the first `*` is
+  // text. Only a `*` outside bold can tell; every other marker may also close.
+  const superseded = new Set<number>();
+  let following: "open" | "close" | undefined;
+  for (let idx = tokens.length - 1; idx >= 0; idx--) {
+    const t = tokens[idx]!;
+    if (t.kind !== "delimiter" || t.length > 3 || t.char !== "*" || !hasPart(t, false)) continue;
+    if (following === "open") superseded.add(idx);
+    if (canDelimit(t, "close", false, false)) following = "close";
+    else if (canDelimit(t, "open", false, false)) following = "open";
   }
 
+  const open = new Set<string>();
+  const runs: RichText[] = [];
+  let buffer = "";
+  const state = (): ScannerState => ({
+    bold: open.has("*true") || open.has("_true"),
+    italic: open.has("*false") || open.has("_false"),
+    strikethrough: open.has("~true"),
+    code: false,
+  });
+  const flush = (): void => {
+    if (buffer.length > 0) runs.push(makeRun(buffer, state(), null));
+    buffer = "";
+  };
+
+  for (let idx = 0; idx < tokens.length; idx++) {
+    const t = tokens[idx]!;
+    if (t.kind === "text") {
+      buffer += t.text;
+      continue;
+    }
+    if (t.kind === "runs") {
+      flush();
+      runs.push(...t.runs.map((run) => withState(run, state())));
+      continue;
+    }
+    // `** **` is how `page get` writes a bold space standing alone, and has
+    // blanks on both sides like the `**` of `2 ** 8`.
+    const space = tokens[idx + 1];
+    const closer = tokens[idx + 2];
+    if (t.length === 2 && t.char === "*" && !open.has("*true") && space?.kind === "text" && space.text.trim() === ""
+      && closer?.kind === "delimiter" && closer.char === "*" && closer.length === 2) {
+      flush();
+      runs.push(makeRun(space.text, { ...state(), bold: true }, null));
+      idx += 2;
+      continue;
+    }
+    // `****` between two bold runs closes one and opens the next; `page get`
+    // writes it when the formatting inside the bold changes.
+    if (t.char === "*" && t.length === 4 && open.has("*true")) continue;
+    // Only `~~` is a marker; `~5` and `~/dir` are text.
+    if (t.length > 3 || (t.char === "~" && t.length !== 2)) {
+      buffer += t.char.repeat(t.length);
+      continue;
+    }
+    for (const strong of [true, false]) {
+      if (!hasPart(t, strong)) continue;
+      const key = `${t.char}${strong}`;
+      const inBold = t.char === "*" && !strong && state().bold;
+      if (open.has(key)) {
+        if (canDelimit(t, "close", strong, inBold)) {
+          flush();
+          open.delete(key);
+          continue;
+        }
+      } else if (!strong && !inBold && superseded.has(idx)) {
+        // literal
+      } else if (canDelimit(t, "open", strong, inBold) && (lastCloser.get(inBold ? "*inBold" : key) ?? -1) > idx) {
+        flush();
+        open.add(key);
+        continue;
+      }
+      buffer += t.char.repeat(strong ? 2 : 1);
+    }
+  }
+  flush();
   return splitLongRuns(runs);
+}
+
+/** `***` holds a strong part and a plain one; `~` only exists doubled. */
+function hasPart(d: Delimiter, strong: boolean): boolean {
+  return strong ? d.length === 2 || (d.length === 3 && d.char !== "~") : d.length % 2 === 1 && d.char !== "~";
+}
+
+/** Add the surrounding emphasis to a run that was finished on its own. */
+function withState(run: RichText, state: ScannerState): RichText {
+  if (run.type === "equation") return run;
+  const a = run.annotations;
+  return {
+    ...run,
+    annotations: {
+      ...a,
+      bold: a.bold || state.bold,
+      italic: a.italic || state.italic,
+      strikethrough: a.strikethrough || state.strikethrough,
+    },
+  };
+}
+
+function withLink(run: RichText, url: string): RichText {
+  if (run.type !== "text") return run;
+  return { ...run, text: { ...run.text, link: isAllowedLinkUrl(url) ? { url } : null }, href: url };
 }
 
 /**
@@ -764,48 +892,6 @@ function findCodeFenceClose(md: string, from: number, len: number): number {
 const DATE_MENTION_RE =
   /^(\d{4}-\d{2}-\d{2}(?:T[0-9:.+\-Z]+)?)(?:\.\.(\d{4}-\d{2}-\d{2}(?:T[0-9:.+\-Z]+)?))?$/;
 
-/** CommonMark rule: _ is not emphasis when both sides are word characters (e.g. multi_select) */
-function isIntraword(md: string, idx: number): boolean {
-  const prev = idx > 0 ? md[idx - 1]! : "";
-  const next = idx < md.length - 1 ? md[idx + 1]! : "";
-  return /\w/.test(prev) && /\w/.test(next);
-}
-
-/**
- * Word-boundary rule for * emphasis. We apply it asymmetrically:
- *   - Closing (italic currently open): accept any *. Once italic is open,
- *     the next * closes it — matching CommonMark's balancing behavior and
- *     keeping ***bold italic*** working.
- *   - Inside bold (state.bold true): accept any *. The surrounding ** already
- *     establishes emphasis context, so nested "word*italic*" is fine.
- *   - Otherwise: require an alphanumeric after, and a matching closer later
- *     in the line. The opener is allowed mid-word, as CommonMark allows for
- *     `*` — the read path emits exactly that shape for a run whose italic
- *     starts after a word character, and rejecting it turned the text into
- *     literal asterisks. The closer requirement is what still rejects
- *     `int *ptr = NULL;`, `*.md` and `$5 * $10`.
- */
-function isAsteriskEmphasis(md: string, idx: number, state: ScannerState): boolean {
-  if (state.italic) return true;
-  if (state.bold) return true;
-  const next = idx < md.length - 1 ? md[idx + 1]! : "";
-  if (/[A-Za-z0-9]/.test(next)) {
-    // Verify a matching closer exists — without this, "int *ptr = NULL;"
-    // would open italic with no closer, mangling the output.
-    for (let j = idx + 1; j < md.length; j++) {
-      if (md[j] === "\\") { j++; continue; }
-      if (md[j] === "`") {
-        const codeEnd = md.indexOf("`", j + 1);
-        if (codeEnd === -1) break;
-        j = codeEnd;
-        continue;
-      }
-      if (md[j] === "*" && /\S/.test(md[j - 1] ?? "")) return true;
-    }
-  }
-  return false;
-}
-
 /**
  * Link URL safelist for rich-text conversion. Notion's API only accepts a
  * small set of URL schemes in `text.link.url`; anything else is rejected at
@@ -816,8 +902,15 @@ function isAsteriskEmphasis(md: string, idx: number, state: ScannerState): boole
  */
 const ALLOWED_LINK_SCHEMES = /^(https?|mailto|tel|notion|ftp|sms):/i;
 function isAllowedLinkUrl(url: string): boolean {
-  if (url.length === 0) return false;
-  return ALLOWED_LINK_SCHEMES.test(url);
+  if (!ALLOWED_LINK_SCHEMES.test(url)) return false;
+  // `http://<host>:8080` and a bare `https://` have the right scheme and still
+  // failed the whole document with "Invalid URL for link".
+  try {
+    new URL(url);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function findLinkEnd(md: string, startIdx: number): { labelEnd: number; urlStart: number; urlEnd: number } | null {
@@ -859,36 +952,30 @@ const MAX_RICH_TEXT_LENGTH = 2000;
  * Splits at UTF-16 code-unit boundaries but never in the middle of a
  * surrogate pair, so emoji and astral-plane characters stay intact.
  */
-function splitLongRuns(runs: RichText[]): RichText[] {
+export function splitLongText(content: string): string[] {
+  const chunks: string[] = [];
+  let offset = 0;
+  while (offset < content.length) {
+    let end = Math.min(offset + MAX_RICH_TEXT_LENGTH, content.length);
+    if (end < content.length) {
+      const code = content.charCodeAt(end - 1);
+      if (code >= 0xD800 && code <= 0xDBFF) end -= 1;  // don't split a surrogate pair
+    }
+    chunks.push(content.slice(offset, end));
+    offset = end;
+  }
+  return chunks;
+}
+
+export function splitLongRuns(runs: RichText[]): RichText[] {
   const result: RichText[] = [];
   for (const run of runs) {
     if (run.type !== "text" || run.text.content.length <= MAX_RICH_TEXT_LENGTH) {
       result.push(run);
       continue;
     }
-    const content = run.text.content;
-    const textRun = run as TextRichText;
-    let offset = 0;
-    while (offset < content.length) {
-      let end = Math.min(offset + MAX_RICH_TEXT_LENGTH, content.length);
-      if (end < content.length) {
-        const code = content.charCodeAt(end - 1);
-        if (code >= 0xD800 && code <= 0xDBFF) {
-          end -= 1;  // don't split a surrogate pair
-        }
-      }
-      const chunk = content.slice(offset, end);
-      result.push({
-        type: "text",
-        text: {
-          content: chunk,
-          link: textRun.text.link,
-        },
-        annotations: { ...textRun.annotations },
-        plain_text: chunk,
-        href: textRun.href,
-      });
-      offset = end;
+    for (const chunk of splitLongText(run.text.content)) {
+      result.push({ ...run, text: { ...run.text, content: chunk }, plain_text: chunk });
     }
   }
   return result;
@@ -903,7 +990,7 @@ const CANONICAL_ID_RE = /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0
  * ordinary link it would become a URL nothing can follow. Anything that is not
  * a well-formed id falls through to the normal link handling.
  */
-function makeMentionRun(url: string, label: string, state: ScannerState): MentionRichText | null {
+function makeMentionRun(url: string, label: string): MentionRichText | null {
   const m = NOTION_MENTION_RE.exec(url);
   if (!m) return null;
   const raw = m[2]!;
@@ -921,12 +1008,7 @@ function makeMentionRun(url: string, label: string, state: ScannerState): Mentio
   return {
     type: "mention",
     mention,
-    annotations: {
-      ...DEFAULT_ANNOTATIONS,
-      bold: state.bold,
-      italic: state.italic,
-      strikethrough: state.strikethrough,
-    },
+    annotations: { ...DEFAULT_ANNOTATIONS },
     plain_text: label,
     href: null,
   };

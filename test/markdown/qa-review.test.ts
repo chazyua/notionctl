@@ -160,9 +160,9 @@ describe("markdownToRichText — link URL type handling", () => {
 
   it("link with empty label", () => {
     const runs = markdownToRichText("[](https://example.com)");
-    // Empty label should still produce a run — content is ""
+    // Shows the address: with "" there would be nothing to see or click.
     assert.equal(runs.length, 1);
-    assert.equal(runs[0]!.plain_text, "");
+    assert.equal(runs[0]!.plain_text, "https://example.com");
   });
 
   it("link with empty URL produces no Notion link", () => {

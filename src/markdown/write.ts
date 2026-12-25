@@ -14,7 +14,7 @@
  * Split across Tasks 19 (basic) and 20 (complex + pass-through).
  */
 
-import { markdownToRichText, unescapeLabel } from "./tokenizer.js";
+import { markdownToRichText, MAX_RUNS, parseInline, splitLongRuns, unescapeLabel } from "./tokenizer.js";
 import type { Block, CalloutIcon, RichText } from "./types.js";
 import { HOSTED_ICON } from "./types.js";
 
@@ -90,7 +90,9 @@ const ALERT_TYPE_TO_COLOR: Record<string, string> = {
 // `id`, so the trailing portion is matched non-greedily and discarded.
 const PASS_THROUGH_RE = /^<!--\s*notion-block:\s*(\w+)\s+id=([\w-]+)(?:\s[^>]*)?\s*-->$/;
 
-const MEDIA_SIDECAR_TYPES = new Set(["image", "video", "file", "pdf"]);
+export const MEDIA_TYPES = new Set(["image", "video", "file", "pdf", "audio"]);
+/** Blocks with no content of their own, rebuilt from their sidecar alone. */
+const STRUCTURAL_SIDECAR_TYPES = new Set(["table_of_contents", "breadcrumb"]);
 const LINK_SIDECAR_TYPES = new Set(["bookmark", "link_preview", "embed"]);
 /**
  * A link line whose sidecar names one of these is a *reference* to a block the
@@ -211,7 +213,7 @@ function markdownToBlocksInternal(md: string, ctx: ParseContext, depth: number):
   const blocks: Block[] = [];
   let i = 0;
   let tableNoHeader = false;
-  let pendingHeading: 1 | 2 | 3 | null = null;
+  let pendingHeading: HeadingLevel | null = null;
 
   while (i < lines.length) {
     const line = lines[i]!;
@@ -243,7 +245,7 @@ function markdownToBlocksInternal(md: string, ctx: ParseContext, depth: number):
     }
 
     // Divider (---, ***, ___)
-    if (/^[-*_]{3,}\s*$/.test(trimmed)) {
+    if (isDivider(trimmed)) {
       blocks.push(makeDividerBlock());
       i++;
       continue;
@@ -256,15 +258,19 @@ function markdownToBlocksInternal(md: string, ctx: ParseContext, depth: number):
       const { alt, url } = parsedImage;
       if (!/^https?:\/\//i.test(url)) {
         // Skip non-HTTP image URLs (javascript:, data:, file://, etc.)
+        const shown = url.length > 80 ? `${url.slice(0, 77)}...` : url;
+        warnHandler?.(
+          `notionctl: image '${shown}' was left out — Notion only takes images by http(s) URL. For a local file, run 'notionctl file upload <file> --parent <page-id>'.`,
+        );
         i++;
         continue;
       }
       // If the next non-blank line is a round-trip sidecar comment naming a
       // media type (video/file/pdf), upgrade the block's type so the original
       // Notion block type survives round-tripping from read → write.
-      let blockType: "image" | "video" | "file" | "pdf" = "image";
+      let blockType: "image" | "video" | "file" | "pdf" | "audio" = "image";
       const sidecar = peekSidecar(lines, i + 1);
-      if (sidecar && MEDIA_SIDECAR_TYPES.has(sidecar.type)) {
+      if (sidecar && MEDIA_TYPES.has(sidecar.type)) {
         blockType = sidecar.type as typeof blockType;
         i = sidecar.nextIdx;
       } else {
@@ -335,13 +341,13 @@ function markdownToBlocksInternal(md: string, ctx: ParseContext, depth: number):
     const atx = /^(#{1,6})(?:\s+(.*))?$/.exec(trimmed);
     if (atx) {
       const hashes = atx[1]!.length;
-      if (hashes > 3 && !ctx.warnedHeadingDowngrade) {
+      if (hashes > 4 && !ctx.warnedHeadingDowngrade) {
         process.stderr.write(
-          "warning: Notion only supports H1-H3; H4/H5/H6 headings will be written as H3.\n",
+          "warning: Notion only supports H1-H4; H5/H6 headings will be written as H4.\n",
         );
         ctx.warnedHeadingDowngrade = true;
       }
-      blocks.push(makeHeadingBlock(Math.min(hashes, 3) as 1 | 2 | 3, atx[2] ?? ""));
+      blocks.push(makeHeadingBlock(Math.min(hashes, 4) as HeadingLevel, atx[2] ?? ""));
       i++;
       continue;
     }
@@ -359,11 +365,11 @@ function markdownToBlocksInternal(md: string, ctx: ParseContext, depth: number):
     }
 
     // Quote (plain, no alert prefix — alerts handled below)
-    if (/^>(?!\s*\[!)/.test(trimmed)) {
+    if (trimmed.startsWith(">") && !ALERT_RE.test(trimmed)) {
       const quoteLines: string[] = [];
       while (i < lines.length) {
         const ql = lines[i]!.trim();
-        if (!/^>/.test(ql) || /^>\s*\[!/.test(ql)) break; // stop at non-quote or alert
+        if (!/^>/.test(ql) || ALERT_RE.test(ql)) break; // stop at non-quote or alert
         // Strip one or more levels of > prefix; flatten nested > > to single level
         const raw = ql.replace(/^>(\s?>)*\s?/, "");
         quoteLines.push(raw);
@@ -426,8 +432,8 @@ function markdownToBlocksInternal(md: string, ctx: ParseContext, depth: number):
     }
 
     // GFM alert (callout)
-    if (/^>\s+\[!(NOTE|TIP|WARNING|IMPORTANT|CAUTION)\]/i.test(trimmed)) {
-      const alertMatch = /^>\s+\[!(NOTE|TIP|WARNING|IMPORTANT|CAUTION)\]\s*(.*)$/i.exec(trimmed);
+    if (ALERT_RE.test(trimmed)) {
+      const alertMatch = ALERT_RE.exec(trimmed);
       const alertType = (alertMatch?.[1] ?? "NOTE").toUpperCase();
       const firstLine = alertMatch?.[2] ?? "";
       i++;
@@ -508,13 +514,13 @@ function markdownToBlocksInternal(md: string, ctx: ParseContext, depth: number):
 
     // Sidecar marking the following <details> as a toggleable heading rather
     // than a plain toggle (emitted by the read path).
-    const headingSidecar = /^<!--\s*notion-heading:\s*([123])\s*-->$/.exec(trimmed);
+    const headingSidecar = /^<!--\s*notion-heading:\s*([1234])\s*-->$/.exec(trimmed);
     if (headingSidecar) {
       // Bind only to a <details> that directly follows. A marker left behind by
       // hand-editing must not retype an unrelated toggle further down.
       const next = nextContentIdx(lines, i + 1);
-      if (next !== -1 && /^<details>/i.test(lines[next]!.trim())) {
-        pendingHeading = Number(headingSidecar[1]) as 1 | 2 | 3;
+      if (next !== -1 && DETAILS_OPEN_RE.test(lines[next]!.trim())) {
+        pendingHeading = Number(headingSidecar[1]) as HeadingLevel;
         i = next;
       } else {
         i++;
@@ -523,9 +529,9 @@ function markdownToBlocksInternal(md: string, ctx: ParseContext, depth: number):
     }
 
     // HTML toggle: <details><summary>...</summary>...</details>
-    if (/^<details>/i.test(trimmed)) {
+    if (DETAILS_OPEN_RE.test(trimmed)) {
       // Check if </details> is on the same line (inline form)
-      const inlineCloseMatch = /^<details>(?:<summary>(.*?)<\/summary>)?(.*?)<\/details>/i.exec(trimmed);
+      const inlineCloseMatch = /^<details(?:\s[^>]*)?>(?:<summary>(.*?)<\/summary>)?(.*?)<\/details>/i.exec(trimmed);
       if (inlineCloseMatch) {
         const summary = inlineCloseMatch[1] ?? "";
         const bodyText = (inlineCloseMatch[2] ?? "").trim();
@@ -556,37 +562,9 @@ function markdownToBlocksInternal(md: string, ctx: ParseContext, depth: number):
           i++;
         }
       }
-      // Collect body lines until matching </details>, tracking nested depth
-      const bodyLines: string[] = [];
-      let detailsDepth = 0;
-      let bodyFence: RegExp | null = null;
-      while (i < lines.length) {
-        const bodyLine = lines[i]!;
-        const bodyTrimmed = bodyLine.trim();
-        // Tags inside a fenced code block are content — counting them let a
-        // documented `<details>` example absorb the blocks after the toggle.
-        if (bodyFence) {
-          if (bodyFence.test(bodyTrimmed)) bodyFence = null;
-          bodyLines.push(bodyLine);
-          i++;
-          continue;
-        }
-        const openFence = /^(`{3,}|~{3,})/.exec(bodyTrimmed);
-        if (openFence) {
-          bodyFence = new RegExp(`^${openFence[1]![0]}{${openFence[1]!.length},}\\s*$`);
-          bodyLines.push(bodyLine);
-          i++;
-          continue;
-        }
-        if (/^<details[\s>]/i.test(bodyTrimmed)) detailsDepth++;
-        if (/^<\/details>\s*$/i.test(bodyTrimmed)) {
-          if (detailsDepth === 0) break;
-          detailsDepth--;
-        }
-        bodyLines.push(bodyLine);
-        i++;
-      }
-      i++; // consume </details>
+      const end = detailsEnd(lines, i);
+      const bodyLines = lines.slice(i, end);
+      i = end + 1; // consume </details>
 
       const bodyMd = bodyLines.join("\n").trim();
       const childBlocks = bodyMd.length > 0
@@ -650,14 +628,20 @@ function markdownToBlocksInternal(md: string, ctx: ParseContext, depth: number):
     // Creating a stub block here would fail Notion's API or silently store
     // an empty block, so we drop it and warn.
     const passMatch = PASS_THROUGH_RE.exec(trimmed);
+    if (passMatch && STRUCTURAL_SIDECAR_TYPES.has(passMatch[1]!)) {
+      const type = passMatch[1]!;
+      blocks.push({ object: "block", id: "", type, has_children: false, [type]: {} } as unknown as Block);
+      i++;
+      continue;
+    }
     if (passMatch) {
       if (warnHandler) {
         const droppedType = passMatch[1]!;
-        const isMedia = droppedType === "image" || droppedType === "video"
-          || droppedType === "file" || droppedType === "pdf";
-        const reason = isMedia
+        const reason = MEDIA_TYPES.has(droppedType)
           ? `Notion-hosted media (uploaded files/images) cannot round-trip through markdown — the signed S3 URL is ephemeral. Re-upload with 'notionctl file upload' or use 'page append' for additive edits.`
-          : `structural blocks (synced_block, column_list, etc.) cannot be expressed in markdown and are preserved only in the original Notion workspace.`;
+          : droppedType === "column_list"
+            ? `Markdown has no columns. Their content is written one column after the other.`
+            : `it cannot be created from Markdown. On a page that already contains it, page update and page sync leave it in place.`;
         warnHandler(`notionctl: dropped '${droppedType}' block on write — ${reason}`);
       }
       i++;
@@ -672,9 +656,7 @@ function markdownToBlocksInternal(md: string, ctx: ParseContext, depth: number):
       // paragraph that merely looks like a row cannot absorb the marker and
       // leave it to strip the header off the next table further down.
       const isTable = next !== -1
-        && /^\|.*\|$/.test(lines[next]!.trim())
-        && next + 1 < lines.length
-        && /^\|\s*:?---/.test(lines[next + 1]!.trim());
+        && isTableStart(lines, next);
       if (isTable) {
         tableNoHeader = true;
         i = next;
@@ -685,7 +667,7 @@ function markdownToBlocksInternal(md: string, ctx: ParseContext, depth: number):
     }
 
     // GFM table — separator row may have alignment colons: | :--- | ---: | :---: |
-    if (/^\|.*\|$/.test(trimmed) && i + 1 < lines.length && /^\|\s*:?---/.test(lines[i + 1]!.trim())) {
+    if (isTableStart(lines, i)) {
       const noHeader = tableNoHeader;
       tableNoHeader = false;
       const headerCells = parseTableRow(trimmed);
@@ -702,7 +684,7 @@ function markdownToBlocksInternal(md: string, ctx: ParseContext, depth: number):
           table_row: { cells: headerCells.map((c) => markdownToRichText(c)) },
         } as unknown as Block);
       }
-      while (i < lines.length && /^\|.*\|$/.test(lines[i]!.trim())) {
+      while (i < lines.length && isTableRow(lines[i]!)) {
         let rowCells = parseTableRow(lines[i]!.trim());
         // Normalize cell count to match header width (Notion API requires uniform width)
         if (rowCells.length > headerCells.length) rowCells = rowCells.slice(0, headerCells.length);
@@ -734,7 +716,7 @@ function markdownToBlocksInternal(md: string, ctx: ParseContext, depth: number):
     // Default: paragraph (may span multiple lines until blank line)
     const paraLines: string[] = [line];
     i++;
-    while (i < lines.length && lines[i]!.trim().length > 0 && !isBlockStart(lines[i]!)) {
+    while (i < lines.length && lines[i]!.trim().length > 0 && !interruptsProse(lines[i]!) && !isTableStart(lines, i)) {
       paraLines.push(lines[i]!);
       i++;
     }
@@ -747,7 +729,7 @@ function markdownToBlocksInternal(md: string, ctx: ParseContext, depth: number):
       i++;
       continue;
     }
-    blocks.push(makeParagraphBlock(paraLines.join("\n")));
+    blocks.push(...makeParagraphBlocks(paraLines.join("\n")));
   }
 
   // Strip empty id fields — Notion API rejects id:"" on new blocks.
@@ -810,6 +792,67 @@ function setextLevel(line: string): 1 | 2 | null {
   return null;
 }
 
+type HeadingLevel = 1 | 2 | 3 | 4;
+
+/** The five GitHub alert types. Any other `[!word]` is an ordinary quote. */
+const ALERT_RE = /^>\s*\[!(NOTE|TIP|WARNING|IMPORTANT|CAUTION)\]\s*(.*)$/i;
+const DETAILS_OPEN_RE = /^<details(?:\s[^>]*)?>/i;
+
+/** `---`, or `- - -` with a space between every two. (`- ---` is a list item.) */
+function isDivider(trimmed: string): boolean {
+  return /^[-*_]{3,}\s*$/.test(trimmed) || /^([-*_])(?:\s+\1){2,}$/.test(trimmed);
+}
+
+/** `|---|:-:|` or `--- | ---`; one dash per column is enough, as in GFM. */
+function isTableSeparator(line: string): boolean {
+  const t = line.trim();
+  return t.includes("|") && /^\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?$/.test(t);
+}
+
+/** A table row. The outer pipes are optional; an escaped pipe is just text. */
+function isTableRow(line: string): boolean {
+  const t = line.trim();
+  return /^\|.*\|$/.test(t) || (/(?:^|[^\\])\|/.test(t) && !isBlockStart(line) && !isListLine(line));
+}
+
+/** A row directly above a separator with the same number of columns. */
+function isTableStart(lines: string[], i: number): boolean {
+  const separator = lines[i + 1];
+  if (separator === undefined || !isTableSeparator(separator) || !isTableRow(lines[i]!)) return false;
+  return parseTableRow(lines[i]!).length === parseTableRow(separator).length
+    // What earlier versions accepted; keep reading tables they wrote.
+    || (/^\|.*\|$/.test(lines[i]!.trim()) && /^\|\s*:?---/.test(separator.trim()));
+}
+
+/**
+ * Index of the `</details>` closing a toggle whose body starts at `from`, or
+ * the end of the text. Tags inside a fenced code block are content — counting
+ * them let a documented `<details>` example absorb the blocks after the toggle.
+ */
+function detailsEnd(lines: string[], from: number): number {
+  let depth = 0;
+  let fence: RegExp | null = null;
+  for (let i = from; i < lines.length; i++) {
+    const t = lines[i]!.trim();
+    if (fence) {
+      if (fence.test(t)) fence = null;
+      continue;
+    }
+    const open = /^(`{3,}|~{3,})/.exec(t);
+    if (open) {
+      fence = new RegExp(`^${open[1]![0]}{${open[1]!.length},}\\s*$`);
+      continue;
+    }
+    // One written on a single line opens and closes itself.
+    if (DETAILS_OPEN_RE.test(t) && !/<\/details>\s*$/i.test(t)) depth++;
+    if (/^<\/details>\s*$/i.test(t)) {
+      if (depth === 0) return i;
+      depth--;
+    }
+  }
+  return lines.length;
+}
+
 /**
  * True when a line would be parsed as the start of a block rather than prose.
  * Exported so the read path can shield paragraph text that happens to look like
@@ -821,15 +864,16 @@ export function isBlockStart(line: string): boolean {
   return (
     /^#{1,6}(\s|$)/.test(t) ||
     /^[-*+]\s/.test(t) ||
-    /^\d+\.\s/.test(t) ||
+    /^\d+[.)]\s/.test(t) ||
     /^>/.test(t) ||
     /^```/.test(t) ||
-    /^[-*_]{3,}\s*$/.test(t) ||
+    isDivider(t) ||
+    isTableSeparator(t) ||
     setextLevel(t) !== null ||
     /^\|.*\|$/.test(t) ||
     /^\$\$/.test(t) ||
     /^!\[/.test(t) ||
-    /^<details>/i.test(t) ||
+    DETAILS_OPEN_RE.test(t) ||
     // The closing tag too: only the opener was shielded, so a paragraph inside
     // a toggle whose text began `</details>` closed the element early and the
     // toggle lost its body.
@@ -851,17 +895,31 @@ function unescapeBlockStarts(text: string): string {
     .join("\n");
 }
 
-function makeParagraphBlock(text: string): Block {
-  return {
-    object: "block",
-    id: "",
-    type: "paragraph",
-    has_children: false,
-    paragraph: { rich_text: markdownToRichText(unescapeBlockStarts(text)), color: "default" },
-  } as Block;
+/** Usually one paragraph; more when the text has more runs than one may hold. */
+function makeParagraphBlocks(text: string): Block[] {
+  const runs = parseInline(unescapeBlockStarts(text));
+  const out: Block[] = [];
+  for (let i = 0; i === 0 || i < runs.length; i += MAX_RUNS) {
+    out.push({
+      object: "block",
+      id: "",
+      type: "paragraph",
+      has_children: false,
+      paragraph: { rich_text: runs.slice(i, i + MAX_RUNS), color: "default" },
+    } as Block);
+  }
+  return out;
 }
 
-function makeHeadingBlock(level: 1 | 2 | 3, text: string): Block {
+/**
+ * Whether a line ends the paragraph above it. A wrapped sentence can happen to
+ * break before `2019) …`; as in GFM only `1)` starts a list there.
+ */
+function interruptsProse(line: string): boolean {
+  return isBlockStart(line) && !/^(?!1\))\d+\)\s/.test(line.trim());
+}
+
+function makeHeadingBlock(level: HeadingLevel, text: string): Block {
   const key = `heading_${level}` as const;
   return {
     object: "block",
@@ -884,7 +942,7 @@ function unescapeSummary(text: string): string {
  * with a level sidecar, and a plain toggle otherwise. Both carry their body the
  * same way, so only the wrapper differs.
  */
-function makeDisclosureBlock(level: 1 | 2 | 3 | null, data: { children?: Block[] }): Block {
+function makeDisclosureBlock(level: HeadingLevel | null, data: { children?: Block[] }): Block {
   const key = level === null ? "toggle" : `heading_${level}` as const;
   return {
     object: "block",
@@ -912,7 +970,7 @@ interface ListItem extends ParsedListLine {
 }
 
 function isListLine(line: string): boolean {
-  return /^\s*[-*+]\s+/.test(line) || /^\s*\d+\.\s+/.test(line);
+  return (/^\s*[-*+]\s+/.test(line) && !isDivider(line.trim())) || /^\s*\d+[.)]\s+/.test(line);
 }
 
 function indentOf(line: string): number {
@@ -980,8 +1038,8 @@ function parseListSection(lines: string[], startIdx: number, ctx: ParseContext, 
       const wrapped: string[] = [];
       while (i < lines.length) {
         const next = lines[i]!;
-        if (next.trim().length === 0 || isListLine(next) || isBlockStart(next)) break;
-        if (indentOf(next) < parsed.indent + 2) break;
+        if (next.trim().length === 0 || indentOf(next) < parsed.indent + 2) break;
+        if ((isListLine(next) || isBlockStart(next)) && interruptsProse(next)) break;
         wrapped.push(next.trim());
         i++;
       }
@@ -1006,11 +1064,13 @@ function parseListSection(lines: string[], startIdx: number, ctx: ParseContext, 
     const owner = ownerAt(indentOf(cur));
     if (owner < 0) break;
     const buf = bufferFor(owner);
-    // A fence and its body dedent to the fence's own column, so the re-parse
-    // still recognises the closing marker; everything else dedents to the
-    // item's body column.
+    // A fence or a toggle dedents to its own column, body included, so the
+    // re-parse still recognises the closing marker and code keeps its
+    // indentation; everything else dedents to the item's body column.
     const fence = /^(`{3,}|~{3,})/.exec(cur.trim());
-    const width = fence ? indentOf(cur) : rawItems[owner]!.body;
+    const toggle = DETAILS_OPEN_RE.test(cur.trim()) && !/<\/details>\s*$/i.test(cur.trim())
+      && detailsEnd(lines, i + 1) < lines.length;
+    const width = fence || toggle ? indentOf(cur) : rawItems[owner]!.body;
     buf.push(dedent(cur, width));
     i++;
     if (fence) {
@@ -1022,6 +1082,11 @@ function parseListSection(lines: string[], startIdx: number, ctx: ParseContext, 
         i++;
         if (closeFence.test(line.trim())) break;
       }
+    } else if (toggle) {
+      // Taken whole: a list in its body would otherwise be read as further
+      // items of the list around it.
+      const end = Math.min(detailsEnd(lines, i) + 1, lines.length);
+      while (i < end) buf.push(dedent(lines[i++]!, width));
     }
   }
 
@@ -1038,11 +1103,11 @@ function classifyListLine(line: string): ParsedListLine | null {
   // Allow empty to-do bodies (`- [ ]` with no trailing text). The previous
   // regex required at least one whitespace + content, which silently
   // demoted bare checkboxes to bulleted list items containing "[x]".
-  const todoMatch = /^-\s+\[([ xX])\](?:\s+(.*))?$/.exec(trimmed);
+  const todoMatch = /^[-*+]\s+\[([ xX])\](?:\s+(.*))?$/.exec(trimmed);
   if (todoMatch) {
     return {
       indent,
-      body: bodyAfter(/^\s*-\s+\[[ xX]\]\s*/),
+      body: bodyAfter(/^\s*[-*+]\s+\[[ xX]\]\s*/),
       type: "todo",
       text: todoMatch[2] ?? "",
       checked: todoMatch[1]!.toLowerCase() === "x",
@@ -1059,9 +1124,9 @@ function classifyListLine(line: string): ParsedListLine | null {
   }
   // Same guard for numbered lists: `1.` with no body needs to be accepted as
   // an empty item rather than dropped to null.
-  const numMatch = /^\d+\.(?:\s+(.*))?$/.exec(trimmed);
+  const numMatch = /^\d+[.)](?:\s+(.*))?$/.exec(trimmed);
   if (numMatch) {
-    return { indent, body: bodyAfter(/^\s*\d+\.\s*/), type: "numbered", text: numMatch[1] ?? "", checked: false };
+    return { indent, body: bodyAfter(/^\s*\d+[.)]\s*/), type: "numbered", text: numMatch[1] ?? "", checked: false };
   }
   return null;
 }
@@ -1159,6 +1224,24 @@ const VALID_LANGUAGES = new Set([
 const LANGUAGE_ALIASES: Record<string, string> = {
   sh: "shell",
   zsh: "shell",
+  console: "shell",
+  "shell-session": "shell",
+  jsx: "javascript",
+  mjs: "javascript",
+  cjs: "javascript",
+  tsx: "typescript",
+  jsonc: "json",
+  json5: "json",
+  golang: "go",
+  csharp: "c#",
+  patch: "diff",
+  make: "makefile",
+  ps1: "powershell",
+  vue: "html",
+  svelte: "html",
+  gql: "graphql",
+  postgresql: "sql",
+  mysql: "sql",
   fish: "shell",
   yml: "yaml",
   ts: "typescript",
@@ -1184,9 +1267,12 @@ const LANGUAGE_ALIASES: Record<string, string> = {
 };
 
 function makeCodeBlock(content: string, language: string): Block {
-  const raw = language.toLowerCase() || "plain text";
-  const resolved = LANGUAGE_ALIASES[raw] ?? raw;
-  const lang = VALID_LANGUAGES.has(resolved) ? resolved : "plain text";
+  // The whole info string first (`visual basic`), then its first word: what
+  // follows is for other tools, as in ```js title="app.js" or ```python {3}.
+  const info = language.toLowerCase();
+  const lang = [info, info.split(/[\s{,:]/)[0]!]
+    .map((name) => LANGUAGE_ALIASES[name] ?? name)
+    .find((name) => VALID_LANGUAGES.has(name)) ?? "plain text";
   const richText: RichText[] = [
     {
       type: "text",
@@ -1201,7 +1287,7 @@ function makeCodeBlock(content: string, language: string): Block {
     id: "",
     type: "code",
     has_children: false,
-    code: { rich_text: richText, caption: [], language: lang },
+    code: { rich_text: splitLongRuns(richText), caption: [], language: lang },
   } as Block;
 }
 
@@ -1246,7 +1332,8 @@ function parseTableRow(line: string): string[] {
       continue;
     }
     if (trimmed[i] === "`") {
-      inCode = !inCode;
+      // A backtick with no partner is text, not a span over the other cells.
+      if (inCode || trimmed.includes("`", i + 1)) inCode = !inCode;
       current += "`";
       continue;
     }

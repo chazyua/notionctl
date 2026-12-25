@@ -630,7 +630,7 @@ describe("markdownToBlocks — callout sidecar color and icon", () => {
   });
 });
 
-describe("markdownToBlocks — H4/H5/H6 headings downgraded to H3", () => {
+describe("markdownToBlocks — H4, and H5/H6 downgraded to it", () => {
   it("writes a stderr warning on downgrade", () => {
     const captured: string[] = [];
     const origWrite = process.stderr.write.bind(process.stderr);
@@ -641,7 +641,7 @@ describe("markdownToBlocks — H4/H5/H6 headings downgraded to H3", () => {
     } finally {
       process.stderr.write = origWrite;
     }
-    assert.ok(captured.some(c => /H[1-3]/.test(c) && /H4|H5|H6|heading/i.test(c)), "warning emitted on stderr");
+    assert.ok(captured.some(c => /H1-H4/.test(c) && /H4|H5|H6|heading/i.test(c)), "warning emitted on stderr");
   });
 
   it("does not re-warn within a single call for multiple downgrades", () => {
@@ -650,26 +650,26 @@ describe("markdownToBlocks — H4/H5/H6 headings downgraded to H3", () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (process.stderr as any).write = (chunk: any) => { captured.push(String(chunk)); return true; };
     try {
-      markdownToBlocks("#### a\n\n#### b\n\n##### c");
+      markdownToBlocks("#### a\n\n##### b\n\n###### c");
     } finally {
       process.stderr.write = origWrite;
     }
-    const warnings = captured.filter(c => /H[1-3]/.test(c));
+    const warnings = captured.filter(c => /H1-H4/.test(c));
     assert.equal(warnings.length, 1, "single consolidated warning");
   });
 
-  it("H4 is downgraded to H3", () => {
+  it("H4 stays an H4", () => {
     const blocks = markdownToBlocks("#### H4 heading");
     assert.equal(blocks.length, 1);
-    assert.equal(blocks[0]!.type, "heading_3");
-    assert.equal((blocks[0] as any).heading_3.rich_text[0].text.content, "H4 heading");
+    assert.equal(blocks[0]!.type, "heading_4");
+    assert.equal((blocks[0] as any).heading_4.rich_text[0].text.content, "H4 heading");
   });
 
-  it("H5 and H6 are also downgraded to H3", () => {
+  it("H5 and H6 are downgraded to H4", () => {
     const blocks = markdownToBlocks("##### H5\n\n###### H6");
     assert.equal(blocks.length, 2);
-    assert.equal(blocks[0]!.type, "heading_3");
-    assert.equal(blocks[1]!.type, "heading_3");
+    assert.equal(blocks[0]!.type, "heading_4");
+    assert.equal(blocks[1]!.type, "heading_4");
   });
 });
 

@@ -80,6 +80,7 @@ export type BlockType =
   | "heading_1"
   | "heading_2"
   | "heading_3"
+  | "heading_4"
   | "bulleted_list_item"
   | "numbered_list_item"
   | "to_do"
@@ -97,6 +98,7 @@ export type BlockType =
   | "video"
   | "file"
   | "pdf"
+  | "audio"
   | "child_page"
   | "child_database"
   | "embed"
@@ -124,10 +126,11 @@ export interface ParagraphBlock extends BaseBlock {
 }
 
 export interface HeadingBlock extends BaseBlock {
-  type: "heading_1" | "heading_2" | "heading_3";
+  type: "heading_1" | "heading_2" | "heading_3" | "heading_4";
   heading_1?: { rich_text: RichText[]; color: string; is_toggleable: boolean; children?: Block[] };
   heading_2?: { rich_text: RichText[]; color: string; is_toggleable: boolean; children?: Block[] };
   heading_3?: { rich_text: RichText[]; color: string; is_toggleable: boolean; children?: Block[] };
+  heading_4?: { rich_text: RichText[]; color: string; is_toggleable: boolean; children?: Block[] };
 }
 
 export interface ListItemBlock extends BaseBlock {
@@ -199,6 +202,7 @@ export interface GenericPassThroughBlock extends BaseBlock {
     | "video"
     | "file"
     | "pdf"
+    | "audio"
     | "child_page"
     | "child_database"
     | "embed"

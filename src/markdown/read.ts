@@ -161,7 +161,7 @@ function escapeBlockStarts(text: string): string {
     .join("\n");
 }
 
-const HEADING_LEVEL: Record<string, 1 | 2 | 3> = { heading_1: 1, heading_2: 2, heading_3: 3 };
+const HEADING_LEVEL: Record<string, number> = { heading_1: 1, heading_2: 2, heading_3: 3, heading_4: 4 };
 
 /**
  * A Markdown heading is a single line by definition, so a soft line break
@@ -205,7 +205,8 @@ function renderBlock(block: Block, depth: number, numberedIndex: number): string
     }
     case "heading_1":
     case "heading_2":
-    case "heading_3": {
+    case "heading_3":
+    case "heading_4": {
       const level = HEADING_LEVEL[block.type]!;
       const data = (block as unknown as Record<string, { rich_text?: RichText[]; is_toggleable?: boolean }>)[block.type];
       const text = richTextToMarkdown(data?.rich_text ?? []);
@@ -364,7 +365,8 @@ function renderBlock(block: Block, depth: number, numberedIndex: number): string
     case "image":
     case "video":
     case "file":
-    case "pdf": {
+    case "pdf":
+    case "audio": {
       const media = (block as unknown as { [key: string]: { caption?: Array<{ plain_text: string }>; external?: { url: string }; file?: { url: string }; name?: string; type?: string } })[block.type];
       // External sources round-trip cleanly through markdown (the URL is a
       // stable public URL). Notion-hosted sources (`type: "file"` or a

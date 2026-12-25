@@ -182,12 +182,11 @@ describe("markdownToRichText", () => {
     assert.equal(roundtripped.find((r) => r.plain_text === "bold italic")?.annotations.bold, true);
   });
 
-  it("handles backticks literally inside a link label", () => {
+  it("reads formatting inside a link label", () => {
     const runs = markdownToRichText("[`code` label](https://example.com)");
-    assert.equal(runs.length, 1);
-    assert.equal(runs[0]!.plain_text, "`code` label");
-    if (runs[0]!.type === "text") {
-      assert.deepEqual(runs[0]!.text.link, { url: "https://example.com" });
+    assert.deepEqual(runs.map((r) => [r.plain_text, r.annotations.code]), [["code", true], [" label", false]]);
+    for (const run of runs) {
+      assert.deepEqual(run.type === "text" && run.text.link, { url: "https://example.com" });
     }
   });
 
