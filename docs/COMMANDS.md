@@ -2,7 +2,7 @@
 
 Complete reference for all 39 notionctl commands.
 
-**Conventions:** All IDs accept Notion URLs, hyphenated UUIDs, or compact hex. All write commands support `--dry-run`. Output defaults to human-friendly in a TTY, JSON when piped. Override with `--format md|json|table|csv`. A flag the command does not have is an error, not ignored.
+**Conventions:** All IDs accept Notion URLs, hyphenated UUIDs, or compact hex. A link copied while a page is open as a preview (`?p=…`) means the previewed page; `db schema`, `db query`, `db update` and `db row create` take the database behind it. All write commands support `--dry-run`. Output defaults to human-friendly in a TTY, JSON when piped. Override with `--format md|json|table|csv`. A flag the command does not have is an error, not ignored.
 
 For `block` commands, a link copied with Notion's "Copy link to block" means that block; everywhere else it means the page.
 

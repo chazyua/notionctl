@@ -5,7 +5,7 @@ import { chmod, mkdtemp, readFile, rm, stat, symlink, writeFile, lstat } from "n
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
-  pageAppendCommand, pageCreateCommand, pageDuplicateCommand, pageFindReplaceCommand,
+  pageAppendCommand, pageCreateCommand, pageDeleteCommand, pageDuplicateCommand, pageFindReplaceCommand,
   pageGetCommand, pageMoveCommand, pageOpenCommand, pageSyncCommand, pageUpdateCommand,
 } from "../../src/commands/page.js";
 import { dbRowGetCommand } from "../../src/commands/db.js";
@@ -529,6 +529,18 @@ describe("page move, find-replace and block links", () => {
     n["append"](PAGE, [para("cat")]);
     await n.run(() => pageFindReplaceCommand({ args: [PAGE, "--find", "cat", "--replace", "x".repeat(2500)] }));
     assert.deepEqual(n.calls.at(-1)!.body.paragraph.rich_text.map((r: any) => r.text.content.length), [2000, 500]);
+  });
+
+  it("page delete and page update with a preview link leave the page behind it alone", async () => {
+    const n = new FakeNotion();
+    n["append"](PAGE, [para("precious")]);
+    n.addPage(SUB, { type: "page_id", page_id: PAGE }, "Previewed", [para("old")]);
+    const link = `https://www.notion.so/ws/Outer-${PAGE.replace(/-/g, "")}?p=${SUB.replace(/-/g, "")}&pm=s`;
+    await file("p.md", "new");
+    await n.run(() => pageUpdateCommand({ args: [link, "--from", "p.md"] }));
+    assert.deepEqual([n.outline(PAGE), n.outline(SUB)], [["paragraph: precious"], ["paragraph: new"]]);
+    await n.run(() => pageDeleteCommand({ args: [link, "--yes"] }));
+    assert.deepEqual([PAGE, SUB].map((id) => n.pages.get(id)!.in_trash), [false, true]);
   });
 
   it("a copied block link means the block in every block command", async () => {

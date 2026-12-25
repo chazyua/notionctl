@@ -12,7 +12,7 @@ import { parseProperty, parsePropertyFlag, splitList, stripQuotes, writeKey, typ
 import { renderProperty } from "../properties/render.js";
 import { completeProperties } from "../properties/complete.js";
 import { renderPageMarkdown, type PageObject } from "./page.js";
-import { resolvePageId, parseFlags, getBooleanFlag, fetchWith404Hint, resolveDatabase, parseJsonObject, readStdinBounded, readFileText, rejectExtraPositionals } from "./shared.js";
+import { resolveDatabaseId, resolvePageId, parseFlags, getBooleanFlag, fetchWith404Hint, resolveDatabase, parseJsonObject, readStdinBounded, readFileText, rejectExtraPositionals } from "./shared.js";
 import { markdownToBlocks } from "../markdown/index.js";
 import type { Block } from "../markdown/index.js";
 import { fetchBlockTree } from "../blocks.js";
@@ -38,7 +38,7 @@ export async function dbSchemaCommand(ctx: { args: string[] }): Promise<string> 
     throw new NotionCliError(ErrorCode.USAGE, "Usage: notionctl db schema <id>");
   }
   rejectExtraPositionals(positional, 1);
-  const id = resolvePageId(positional[0]!);
+  const id = resolveDatabaseId(positional[0]!);
   const { schema } = await fetchSchema(id);
   const format = chooseFormat(flags.get("format") as Format | undefined, {
     isTty: isStdoutTty(),
@@ -225,7 +225,7 @@ export async function dbQueryCommand(ctx: { args: string[] }): Promise<string> {
     throw new NotionCliError(ErrorCode.USAGE, "Usage: notionctl db query <id> [--filter ...] [--sort ...]");
   }
   rejectExtraPositionals(positional, 1);
-  const id = resolvePageId(positional[0]!);
+  const id = resolveDatabaseId(positional[0]!);
 
   const filterFlags = repeated.get("filter") ?? [];
   const filterJsonFlag = flags.get("filter-json");
@@ -461,7 +461,7 @@ export async function dbUpdateCommand(ctx: { args: string[] }): Promise<string> 
     );
   }
   rejectExtraPositionals(positional, 1);
-  const id = resolvePageId(positional[0]!);
+  const id = resolveDatabaseId(positional[0]!);
 
   const payload: Record<string, unknown> = {};
 
@@ -639,7 +639,7 @@ export async function dbRowCreateCommand(ctx: { args: string[] }): Promise<strin
     throw new NotionCliError(ErrorCode.USAGE, "Usage: notionctl db row create <db-id> [--prop Key=value ...]");
   }
   rejectExtraPositionals(positional, 1);
-  const dbId = resolvePageId(positional[0]!);
+  const dbId = resolveDatabaseId(positional[0]!);
   const { schema, dataSourceId } = await fetchSchema(dbId);
 
   const properties: Record<string, unknown> = {};

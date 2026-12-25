@@ -106,6 +106,16 @@ it("db update renames a text column called 'title', not the title column", async
   assert.deepEqual(n.calls.at(-1)!.body.properties, { "t%3Ax": { name: "Subtitle" } });
 });
 
+it("a database link with a row open in it still means the database", async () => {
+  const link = `https://www.notion.so/ws/${DB.replace(/-/g, "")}?v=${"3".repeat(32)}&p=${"6".repeat(32)}&pm=s`;
+  const n = fake();
+  await n.run(() => dbSchemaCommand({ args: [link] }));
+  await n.run(() => dbQueryCommand({ args: [link] }));
+  await n.run(() => dbUpdateCommand({ args: [link, "--title", "T"] }));
+  await n.run(() => dbRowCreateCommand({ args: [link, "--prop", "Name=x"] }));
+  assert.ok(n.calls.every((c) => !c.path.includes("6666")), "the row was not touched");
+});
+
 describe("db row create / update", () => {
   it("writes a text column named 'title' without renaming the row", async () => {
     const n = fake();

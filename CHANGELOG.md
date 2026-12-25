@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `page update` and `page sync` trashed sub-pages that sat inside a toggle or
   column, and deleted synced blocks. Anything Markdown cannot recreate now stays.
 - `block delete` with a link copied from a block trashed the whole page.
+- A link copied while a page was open as a preview (`?p=…`) meant the page behind
+  it, so `page delete`, `page update` and `page sync` hit the wrong page.
 - `db update --add-prop` on an existing column changed its type and emptied it in
   every row. It is refused, as are changes to a column that does not exist.
 - Syncing a database row's file renamed the row to the first heading in it and

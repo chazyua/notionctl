@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { writeFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseFlags, resolvePageId, resolveBlockId, rejectUnknownFlags, getBooleanFlag, readFileText, parseJsonObject, rejectExtraPositionals, readStdinBounded } from "../../src/commands/shared.js";
+import { parseFlags, resolveDatabaseId, resolvePageId, resolveBlockId, rejectUnknownFlags, getBooleanFlag, readFileText, parseJsonObject, rejectExtraPositionals, readStdinBounded } from "../../src/commands/shared.js";
 import { PassThrough } from "node:stream";
 import { NotionCliError, ErrorCode } from "../../src/errors.js";
 
@@ -428,6 +428,31 @@ describe("resolveBlockId", () => {
   it("falls back to the page or a bare id", () => {
     assert.equal(resolveBlockId(`https://app.notion.com/p/${page}`), uuid("1"));
     assert.equal(resolveBlockId(block), uuid("2"));
+  });
+});
+
+describe("a link to a page opened as a preview", () => {
+  const outer = "1".repeat(32);
+  const inner = "2".repeat(32);
+  const uuid = (c: string): string => [8, 4, 4, 4, 12].map((n) => c.repeat(n)).join("-");
+
+  it("means the previewed page", () => {
+    for (const link of [
+      `https://www.notion.so/ws/Outer-${outer}?p=${inner}&pm=s`,
+      `https://www.notion.so/ws/${outer}?v=${"3".repeat(32)}&p=${inner}&pm=c`,
+      `https://app.notion.com/p/Outer-${outer}?p=${uuid("2")}`,
+    ]) {
+      assert.equal(resolvePageId(link), uuid("2"), link);
+      assert.equal(resolveBlockId(link), uuid("2"), link);
+      assert.equal(resolveBlockId(`${link}#${"4".repeat(32)}`), uuid("4"), "a block link wins");
+    }
+  });
+  it("means the database where a database is asked for", () => {
+    assert.equal(resolveDatabaseId(`https://www.notion.so/ws/${outer}?v=${"3".repeat(32)}&p=${inner}`), uuid("1"));
+  });
+  it("is refused when the preview's id is damaged, and other parameters are ignored", () => {
+    assert.throws(() => resolvePageId(`https://www.notion.so/Outer-${outer}?p=22222`), /Could not parse/);
+    assert.equal(resolvePageId(`https://www.notion.so/Outer-${outer}?pvs=4&p=`), uuid("1"));
   });
 });
 

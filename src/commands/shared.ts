@@ -297,7 +297,7 @@ export function resolveBlockId(input: string): string {
   return resolvePageId(fragment ? fragment[1]! : input);
 }
 
-export function resolvePageId(input: string): string {
+export function resolveDatabaseId(input: string): string {
   let raw = input.trim().split("#")[0]!;  // strip #block-anchor fragments
   raw = raw.split("?")[0]!;              // strip ?query-string parameters
   raw = raw.replace(/\/+$/, "");         // strip trailing slashes
@@ -314,6 +314,16 @@ export function resolvePageId(input: string): string {
     );
   }
   return `${compact.slice(0, 8)}-${compact.slice(8, 12)}-${compact.slice(12, 16)}-${compact.slice(16, 20)}-${compact.slice(20, 32)}`;
+}
+
+/**
+ * Resolve an id for a command that acts on a *page*. With a page open as a
+ * preview, the address is that of the page or database behind it, and the one
+ * being looked at is in `p=`.
+ */
+export function resolvePageId(input: string): string {
+  const preview = /[?&]p=([^&#]+)/.exec(input)?.[1];
+  return resolveDatabaseId(preview ?? input);
 }
 
 /**
