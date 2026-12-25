@@ -8,7 +8,7 @@ import { blocksToMarkdown, markdownToBlocks } from "../markdown/index.js";
 import type { Block } from "../markdown/index.js";
 import { fetchBlockTree } from "../blocks.js";
 import { frontmatterBody } from "../sync/frontmatter.js";
-import { resolvePageId, parseFlags, getBooleanFlag, fetchWith404Hint, parseJsonObject, readStdinBounded, readFileText, rejectExtraPositionals } from "./shared.js";
+import { resolveBlockId, parseFlags, getBooleanFlag, fetchWith404Hint, parseJsonObject, readStdinBounded, readFileText, rejectExtraPositionals } from "./shared.js";
 import { NotionCliError, ErrorCode } from "../errors.js";
 import { renderJson, chooseFormat, isStdoutTty, type Format } from "../output.js";
 
@@ -18,7 +18,7 @@ export async function blockGetCommand(ctx: { args: string[] }): Promise<string> 
     throw new NotionCliError(ErrorCode.USAGE, "Usage: notionctl block get <id>");
   }
   rejectExtraPositionals(positional, 1);
-  const id = resolvePageId(positional[0]!);
+  const id = resolveBlockId(positional[0]!);
   const block = await fetchWith404Hint(
     () => notionRequest("GET", `/blocks/${id}`),
     `Block ${id}`,
@@ -51,7 +51,7 @@ export async function blockChildrenCommand(ctx: { args: string[] }): Promise<str
     throw new NotionCliError(ErrorCode.USAGE, "Usage: notionctl block children <id> [--recursive]");
   }
   rejectExtraPositionals(positional, 1);
-  const id = resolvePageId(positional[0]!);
+  const id = resolveBlockId(positional[0]!);
   const recursive = getBooleanFlag(flags, "recursive");
 
   let children: Block[];
@@ -85,7 +85,7 @@ export async function blockAppendCommand(ctx: { args: string[] }): Promise<strin
     throw new NotionCliError(ErrorCode.USAGE, "Usage: notionctl block append <id> [--from file.md] [--after <block-id>]");
   }
   rejectExtraPositionals(positional, 1);
-  const id = resolvePageId(positional[0]!);
+  const id = resolveBlockId(positional[0]!);
   const fromFile = flags.get("from");
   // Additive commands (append) auto-read piped stdin without requiring
   // --from, unlike destructive-replacement commands (page update) which
@@ -102,7 +102,7 @@ export async function blockAppendCommand(ctx: { args: string[] }): Promise<strin
     return renderJson({ action: "block append", id, blocks: [], warning: "no blocks parsed from input" });
   }
   const afterFlag = flags.get("after");
-  const afterId = afterFlag ? resolvePageId(afterFlag) : undefined;
+  const afterId = afterFlag ? resolveBlockId(afterFlag) : undefined;
 
   if (getBooleanFlag(flags, "dry-run")) {
     return renderJson({ action: "block append", id, blocks, after: afterId ?? null });
@@ -120,7 +120,7 @@ export async function blockUpdateCommand(ctx: { args: string[] }): Promise<strin
     throw new NotionCliError(ErrorCode.USAGE, "Usage: notionctl block update <id> --prop-json '<json>'");
   }
   rejectExtraPositionals(positional, 1);
-  const id = resolvePageId(positional[0]!);
+  const id = resolveBlockId(positional[0]!);
   const propJson = flags.get("prop-json");
   if (!propJson) {
     throw new NotionCliError(ErrorCode.USAGE, "block update requires --prop-json '<raw Notion block shape>'");
@@ -145,7 +145,7 @@ export async function blockDeleteCommand(ctx: { args: string[] }): Promise<strin
   if (!getBooleanFlag(flags, "yes")) {
     throw new NotionCliError(ErrorCode.USAGE, "Refusing to delete without --yes");
   }
-  const id = resolvePageId(positional[0]!);
+  const id = resolveBlockId(positional[0]!);
   if (getBooleanFlag(flags, "dry-run")) {
     return renderJson({ action: "block delete", id });
   }

@@ -178,7 +178,7 @@ async function notionRequestSingle<T = unknown>(
       if (unsafeToRepeat) {
         throw new NotionCliError(
           ErrorCode.NETWORK_ERROR,
-          `${method} ${path} ${timedOut ? `timed out after ${timeoutMs}ms` : `failed: ${(err as Error).message}`} before a response arrived. The request may still have been applied.`,
+          `${method} ${path} ${timedOut ? `timed out after ${timeoutMs}ms` : `failed: ${describeFetchError(err)}`} before a response arrived. The request may still have been applied.`,
           { suggestions: [NO_RETRY_HINT], ...(timedOut ? {} : { cause: err }) },
         );
       }
@@ -194,8 +194,8 @@ async function notionRequestSingle<T = unknown>(
         if (attempt === MAX_ATTEMPTS - 1) {
           throw new NotionCliError(
             ErrorCode.NETWORK_ERROR,
-            `Network error calling ${path}: ${(err as Error).message}`,
-            { cause: err },
+            `Network error calling ${path}: ${describeFetchError(err)}`,
+            { cause: err, suggestions: [NETWORK_HINT] },
           );
         }
       }
@@ -297,7 +297,8 @@ async function parseResponse<T>(
     }
 
     const code = mapStatusToErrorCode(response.status);
-    throw new NotionCliError(code, `${path}: ${apiMessage}`, suggestions ? { suggestions } : undefined);
+    const hints = suggestions ?? (code === ErrorCode.AUTH_INVALID ? [TOKEN_HINT] : undefined);
+    throw new NotionCliError(code, `${path}: ${apiMessage}`, hints ? { suggestions: hints } : undefined);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
@@ -307,6 +308,17 @@ async function parseResponse<T>(
 function isRedirect(response: Response): boolean {
   return response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400);
 }
+
+/** `fetch failed` on its own says nothing; the reason (ENOTFOUND, …) is in the cause. */
+function describeFetchError(err: unknown): string {
+  const e = err as Error & { cause?: { message?: string; code?: string } };
+  const why = e.cause?.message || e.cause?.code;
+  return why ? `${e.message} (${why})` : e.message;
+}
+
+const TOKEN_HINT =
+  "Run 'notionctl auth set' to store a valid token, or check the NOTION_TOKEN environment variable if it is set.";
+const NETWORK_HINT = "Check your internet connection, VPN or proxy, then run the command again.";
 
 function isAbort(err: unknown): boolean {
   const name = (err as Error)?.name;
@@ -382,15 +394,20 @@ export async function notionRequest<T = unknown>(
 
   const maxPages = opts.maxPages ?? 100;
   const allResults: unknown[] = [...first.results];
-  let cursor = first.has_more ? first.next_cursor : null;
+  // Only reads page. An append also answers with a list, and following a cursor
+  // there would mean sending the write again.
+  const canPage = method === "GET" || method === "POST";
+  let cursor = canPage && first.has_more ? first.next_cursor : null;
   let page = 1;
 
   while (cursor && page < maxPages) {
-    const nextBody = method === "POST" && body && typeof body === "object"
-      ? { ...(body as object), start_cursor: cursor }
+    // A POST with no body still has to carry the cursor: without it every
+    // request returned page one again, and the result was a hundred copies.
+    const nextBody = method === "POST"
+      ? { ...((body ?? {}) as object), start_cursor: cursor }
       : undefined;
     const nextPath = method === "GET"
-      ? appendQuery(path, "start_cursor", cursor)
+      ? setQuery(path, "start_cursor", cursor)
       : path;
 
     const next = await notionRequestSingle<unknown>(method, nextPath, nextBody);
@@ -428,22 +445,148 @@ export async function notionRequest<T = unknown>(
 }
 
 /**
- * Append blocks to a page/block, automatically chunking to stay within
- * Notion's 100-block-per-request limit. Returns the combined results.
+ * Notion's limits on one request that carries blocks, each verified against the
+ * live API: 100 entries per `children` array, 1000 blocks in total, 500 KB of
+ * JSON, and two levels of `children` below the top level. Exceeding any of them
+ * rejects the whole request, so a single 150-row table used to fail a document.
  */
-const BLOCK_CHUNK_SIZE = 100;
+const MAX_CHILDREN = 100;
+const MAX_REQUEST_BLOCKS = 1000;
+const MAX_REQUEST_BYTES = 450_000;   // headroom for the envelope around the blocks
+const MAX_CHILD_DEPTH = 2;
 
+type RawBlock = { type?: string; [key: string]: unknown };
+
+function childrenOf(block: RawBlock): RawBlock[] {
+  const data = block.type ? (block[block.type] as { children?: RawBlock[] } | undefined) : undefined;
+  return data?.children ?? [];
+}
+
+/**
+ * The leading children that can travel in the same request as their parent. A
+ * table carries its rows as children, so it needs one level more than others;
+ * a column layout is only accepted at the top level of a request.
+ */
+function sendableChildren(block: RawBlock, limit: number, depth: number): RawBlock[] {
+  if (depth >= MAX_CHILD_DEPTH) return [];
+  const kids = childrenOf(block);
+  const tooDeep = kids.findIndex((k) =>
+    k.type === "column_list" || (k.type === "table" && depth === MAX_CHILD_DEPTH - 1));
+  return kids.slice(0, tooDeep === -1 ? limit : Math.min(tooDeep, limit));
+}
+
+/**
+ * The block with only the children that fit, at most `limit` in each array;
+ * `appendRemainder` writes the rest. Returns `block` itself when all of it fits.
+ */
+function trim(block: RawBlock, limit: number, depth = 0): RawBlock {
+  const kids = childrenOf(block);
+  const sent = sendableChildren(block, limit, depth).map((k) => trim(k, limit, depth + 1));
+  if (sent.length === kids.length && sent.every((k, i) => k === kids[i])) return block;
+  const type = block.type!;
+  const { children: _all, ...data } = block[type] as { children?: RawBlock[] };
+  // A column must state its children even when they all have to follow later.
+  const keep = sent.length > 0 || type === "column";
+  return { ...block, [type]: keep ? { ...data, children: sent } : data };
+}
+
+function countBlocks(block: RawBlock): number {
+  return childrenOf(block).reduce((n, k) => n + countBlocks(k), 1);
+}
+
+interface Fitted { sent: RawBlock; limit: number; count: number; bytes: number }
+
+/** Trim one block until it fits a request on its own. */
+function fit(block: RawBlock): Fitted {
+  for (let limit = MAX_CHILDREN; ; limit = Math.ceil(limit / 2)) {
+    const sent = trim(block, limit);
+    const count = countBlocks(sent);
+    const bytes = Buffer.byteLength(JSON.stringify(sent));
+    if (limit === 1 || (count <= MAX_REQUEST_BLOCKS && bytes <= MAX_REQUEST_BYTES)) return { sent, limit, count, bytes };
+  }
+}
+
+/** The leading blocks one request can carry; always at least one. */
+function nextRequest(blocks: RawBlock[]): Fitted[] {
+  const out: Fitted[] = [];
+  let count = 0;
+  let bytes = 0;
+  for (const block of blocks.slice(0, MAX_CHILDREN)) {
+    const fitted = fit(block);
+    count += fitted.count;
+    bytes += fitted.bytes;
+    if (out.length > 0 && (count > MAX_REQUEST_BLOCKS || bytes > MAX_REQUEST_BYTES)) break;
+    out.push(fitted);
+  }
+  return out;
+}
+
+/** Write what `trim` left out of a block that now exists as `id`. */
+async function appendRemainder(id: string, block: RawBlock, limit: number, depth = 0): Promise<void> {
+  const kids = childrenOf(block);
+  const sendable = sendableChildren(block, limit, depth);
+  const cut = (k: RawBlock): boolean => trim(k, limit, depth + 1) !== k;
+  if (sendable.some(cut)) {
+    const created = await notionRequest<{ results: Array<{ id: string }> }>("GET", `/blocks/${id}/children`);
+    for (let i = 0; i < sendable.length; i++) {
+      if (cut(sendable[i]!)) await appendRemainder(created.results[i]!.id, sendable[i]!, limit, depth + 1);
+    }
+  }
+  if (sendable.length < kids.length) await appendAll(id, kids.slice(sendable.length), []);
+}
+
+/**
+ * Split blocks for a `POST /pages`: what can be sent with it, and what has to
+ * be appended after. Creating a page does not return its blocks' ids, so the
+ * first part stops before any block that needs finishing afterwards.
+ */
+export function splitForCreate<T>(blocks: T[]): { first: T[]; rest: T[] } {
+  const fitted = nextRequest(blocks as unknown as RawBlock[]);
+  const partial = fitted.findIndex((f, i) => f.sent !== blocks[i]);
+  const n = partial === -1 ? fitted.length : partial;
+  return { first: blocks.slice(0, n), rest: blocks.slice(n) };
+}
+
+/**
+ * Append blocks to a page/block in as many requests as Notion's limits need,
+ * finishing any block whose children did not fit alongside it. Returns the
+ * top-level blocks created.
+ */
 export async function appendBlocksChunked(
   parentId: string,
   blocks: unknown[],
   opts?: { after?: string },
 ): Promise<{ results: unknown[] }> {
-  const allResults: unknown[] = [];
-  let afterId = opts?.after;
+  const results: unknown[] = [];
+  try {
+    await appendAll(parentId, blocks, results, opts?.after);
+  } catch (err) {
+    // Without this a failure on the second request read as "nothing happened",
+    // and running the command again wrote the first hundred blocks twice.
+    if (results.length === 0 || !(err instanceof NotionCliError)) throw err;
+    throw new NotionCliError(
+      err.code,
+      `${err.message} — stopped part-way: ${results.length} of ${blocks.length} top-level blocks were already written, and what is nested in them may be incomplete.`,
+      { suggestions: err.suggestions, cause: err },
+    );
+  }
+  return { results };
+}
 
-  for (let i = 0; i < blocks.length; i += BLOCK_CHUNK_SIZE) {
-    const chunk = blocks.slice(i, i + BLOCK_CHUNK_SIZE);
-    const body: Record<string, unknown> = { children: chunk };
+async function appendAll(
+  parentId: string,
+  blocks: unknown[],
+  allResults: unknown[],
+  after?: string,
+): Promise<void> {
+  let afterId = after;
+  let remaining = blocks as RawBlock[];
+
+  while (remaining.length > 0) {
+    const request = nextRequest(remaining);
+    const chunk = remaining.slice(0, request.length);
+    remaining = remaining.slice(chunk.length);
+    const body: Record<string, unknown> = { children: request.map((f) => f.sent) };
     if (afterId) {
       body.position = { type: "after_block", after_block: { id: afterId } };
     }
@@ -456,9 +599,11 @@ export async function appendBlocksChunked(
     if (res.results.length > 0) {
       afterId = res.results[res.results.length - 1]!.id;
     }
+    for (let i = 0; i < chunk.length; i++) {
+      const { sent, limit } = request[i]!;
+      if (sent !== chunk[i]) await appendRemainder(res.results[i]!.id, chunk[i]!, limit);
+    }
   }
-
-  return { results: allResults };
 }
 
 /**
@@ -618,7 +763,11 @@ export async function exchangeOAuthCode(
     if (err instanceof Error && err.name === "AbortError") {
       throw new NotionCliError(ErrorCode.NETWORK_ERROR, `OAuth token exchange timed out after ${timeoutMs}ms`);
     }
-    throw err;
+    throw new NotionCliError(
+      ErrorCode.NETWORK_ERROR,
+      `OAuth token exchange failed: ${describeFetchError(err)}`,
+      { cause: err, suggestions: [NETWORK_HINT] },
+    );
   } finally {
     clearTimeout(timer);
   }
@@ -639,7 +788,12 @@ export async function exchangeOAuthCode(
     throw new NotionCliError(ErrorCode.AUTH_INVALID, `Token exchange failed: ${message}`);
   }
 
-  const data = (await response.json()) as { access_token?: string };
+  const data = (await response.json().catch(() => {
+    throw new NotionCliError(
+      ErrorCode.NETWORK_ERROR,
+      "OAuth token exchange returned a non-JSON response. A proxy or captive portal may be intercepting the request.",
+    );
+  })) as { access_token?: string };
   if (!data.access_token) {
     throw new NotionCliError(ErrorCode.AUTH_INVALID, "Token exchange response missing access_token");
   }
@@ -647,7 +801,10 @@ export async function exchangeOAuthCode(
   return data.access_token;
 }
 
-function appendQuery(path: string, key: string, value: string): string {
-  const separator = path.includes("?") ? "&" : "?";
-  return `${path}${separator}${encodeURIComponent(key)}=${encodeURIComponent(value)}`;
+/** Set a query parameter, replacing any value the caller already supplied. */
+function setQuery(path: string, key: string, value: string): string {
+  const [base, query = ""] = path.split("?", 2);
+  const params = new URLSearchParams(query);
+  params.set(key, value);
+  return `${base}?${params.toString()}`;
 }

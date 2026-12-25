@@ -7,50 +7,29 @@
  * invocation and used to type-check property flags.
  */
 
-import { notionRequest, appendBlocksChunked } from "../http.js";
-import { parseProperty, parsePropertyFlag, type PropertySchema } from "../properties/parse.js";
+import { notionRequest, appendBlocksChunked, splitForCreate } from "../http.js";
+import { parseProperty, parsePropertyFlag, splitList, stripQuotes, writeKey, type PropertySchema } from "../properties/parse.js";
 import { renderProperty } from "../properties/render.js";
-import { resolvePageId, parseFlags, getBooleanFlag, fetchWith404Hint, parseJsonObject, readStdinBounded, readFileText, rejectExtraPositionals } from "./shared.js";
-import { markdownToBlocks, blocksToMarkdown } from "../markdown/index.js";
+import { completeProperties } from "../properties/complete.js";
+import { renderPageMarkdown, type PageObject } from "./page.js";
+import { resolvePageId, parseFlags, getBooleanFlag, fetchWith404Hint, resolveDatabase, parseJsonObject, readStdinBounded, readFileText, rejectExtraPositionals } from "./shared.js";
+import { markdownToBlocks } from "../markdown/index.js";
 import type { Block } from "../markdown/index.js";
 import { fetchBlockTree } from "../blocks.js";
 import { NotionCliError, ErrorCode } from "../errors.js";
 import { renderJson, renderTable, renderCsv, chooseFormat, isStdoutTty, type Format } from "../output.js";
-import { stringifyYaml, type YamlObject } from "../utils/yaml.js";
 import { frontmatterBody } from "../sync/frontmatter.js";
-import { RESERVED_FRONTMATTER_KEYS } from "../sync/sync.js";
 
-/**
- * Resolve a database ID to its primary data source ID. Since API version
- * 2025-09-03, `GET /databases/{id}` returns a `data_sources` array instead
- * of an inline `properties` schema. All schema operations (query, update
- * properties, get schema) now go through `/data_sources/{dsId}`.
- */
-async function resolveDataSourceId(dbId: string): Promise<string> {
-  const db = await fetchWith404Hint(
-    () => notionRequest<{ data_sources?: Array<{ id: string }> }>(
-      "GET",
-      `/databases/${dbId}`,
-    ),
-    `Database ${dbId}`,
-  );
-  const ds = db.data_sources?.[0];
-  if (!ds) {
-    throw new NotionCliError(
-      ErrorCode.API_ERROR,
-      `Database ${dbId} has no data sources — cannot resolve schema.`,
-    );
-  }
-  return ds.id;
+type Schema = Record<string, PropertySchema>;
+
+async function fetchDataSourceSchema(dataSourceId: string): Promise<Schema> {
+  const ds = await notionRequest<{ properties: Schema }>("GET", `/data_sources/${dataSourceId}`);
+  return ds.properties;
 }
 
-async function fetchSchema(dbId: string): Promise<{ schema: Record<string, PropertySchema>; dataSourceId: string }> {
-  const dataSourceId = await resolveDataSourceId(dbId);
-  const ds = await notionRequest<{ properties: Record<string, PropertySchema> }>(
-    "GET",
-    `/data_sources/${dataSourceId}`,
-  );
-  return { schema: ds.properties, dataSourceId };
+async function fetchSchema(id: string): Promise<{ schema: Schema; databaseId: string; dataSourceId: string }> {
+  const ids = await resolveDatabase(id);
+  return { ...ids, schema: await fetchDataSourceSchema(ids.dataSourceId) };
 }
 
 export async function dbSchemaCommand(ctx: { args: string[] }): Promise<string> {
@@ -75,36 +54,6 @@ export async function dbSchemaCommand(ctx: { args: string[] }): Promise<string> 
   };
   if (format === "csv") return renderCsv(tableData);
   return renderTable(tableData);
-}
-
-/**
- * Split a comma-separated list while respecting double/single quoted
- * segments. Used by multi_select filters so values with embedded commas
- * ("Design, Review") can be passed literally.
- */
-function splitQuotedCsv(raw: string): string[] {
-  const out: string[] = [];
-  let current = "";
-  let inQuote: '"' | "'" | null = null;
-  for (let i = 0; i < raw.length; i++) {
-    const c = raw[i]!;
-    if (inQuote) {
-      if (c === inQuote && raw[i - 1] !== "\\") { inQuote = null; continue; }
-      current += c;
-      continue;
-    }
-    if (c === '"' || c === "'") { inQuote = c; continue; }
-    if (c === ",") {
-      const trimmed = current.trim();
-      if (trimmed.length > 0) out.push(trimmed);
-      current = "";
-      continue;
-    }
-    current += c;
-  }
-  const trimmed = current.trim();
-  if (trimmed.length > 0) out.push(trimmed);
-  return out;
 }
 
 /**
@@ -141,10 +90,18 @@ export function parseSimpleFilter(expr: string, schema: Record<string, PropertyS
   }
   const { op, index } = match;
   const key = expr.slice(0, index).trim();
-  const value = expr.slice(index + op.length).trim();
+  const rawValue = expr.slice(index + op.length).trim();
+  const value = stripQuotes(rawValue);
   const prop = schema[key];
   if (!prop) {
     throw new NotionCliError(ErrorCode.INVALID_PROPERTY, `Unknown property: ${key}`);
+  }
+  // Notion reads an empty comparison as no filter at all, so an unset shell
+  // variable in `--filter "Status=$VAR"` returned every row.
+  if (value.length === 0) {
+    throw new NotionCliError(ErrorCode.USAGE, `Filter on property '${key}' needs a value (got an empty one)`, {
+      suggestions: [`For rows where it is empty: --filter-json '${JSON.stringify({ property: key, [prop.type]: { is_empty: true } })}'`],
+    });
   }
   switch (prop.type) {
     case "select":
@@ -155,7 +112,7 @@ export function parseSimpleFilter(expr: string, schema: Record<string, PropertyS
       return { property: key, status: { equals: value } };
     case "multi_select": {
       if (op !== "=") throw new NotionCliError(ErrorCode.USAGE, `multi_select filter only supports =`);
-      const values = splitQuotedCsv(value);
+      const values = splitList(rawValue);
       if (values.length === 0) {
         throw new NotionCliError(ErrorCode.USAGE, `multi_select filter needs at least one value`);
       }
@@ -178,12 +135,6 @@ export function parseSimpleFilter(expr: string, schema: Record<string, PropertyS
       return { property: key, checkbox: { equals: truthy.has(v) } };
     }
     case "number": {
-      // Number("") is 0 and passes isFinite, so an empty value would silently
-      // become a "equals 0" filter and return the wrong rows — most likely via
-      // an unset shell variable in `--filter "Count=$VAR"`.
-      if (value.trim().length === 0) {
-        throw new NotionCliError(ErrorCode.USAGE, `Filter on number property '${key}' needs a value (got an empty one)`);
-      }
       const n = Number(value);
       if (!Number.isFinite(n)) {
         throw new NotionCliError(ErrorCode.USAGE, `Invalid number in filter: ${value}`);
@@ -255,14 +206,14 @@ export function parseSimpleSort(expr: string, schema: Record<string, PropertySch
  * List values are joined with ", ", which made a single option containing a
  * comma ("Bug, Regression") indistinguishable from two options — and feeding
  * that cell back through `--prop` really did create two. Quoting the items
- * that contain a comma matches what the --prop list parser reads back.
+ * that would read back differently matches what the --prop list parser expects.
  */
 function formatCell(value: unknown): string {
   if (value === null || value === undefined) return "";
   if (Array.isArray(value)) {
     return value
       .map((v) => String(v))
-      .map((v) => (v.includes(",") || v.includes('"') ? `"${v.replace(/"/g, '\\"')}"` : v))
+      .map((v) => (/[,"]|^['[]/.test(v) ? `"${v.replace(/"/g, '\\"')}"` : v))
       .join(", ");
   }
   return typeof value === "string" ? value : String(value);
@@ -281,7 +232,7 @@ export async function dbQueryCommand(ctx: { args: string[] }): Promise<string> {
   // Checked before the schema fetch so a usage error costs no API call.
   // Previously --filter was silently dropped whenever --filter-json was also
   // given, so the query ran with a filter the user never asked for.
-  if (filterJsonFlag && filterFlags.length > 0) {
+  if (filterJsonFlag !== undefined && filterFlags.length > 0) {
     throw new NotionCliError(
       ErrorCode.USAGE,
       "Cannot combine --filter and --filter-json. Use one or the other.",
@@ -292,7 +243,7 @@ export async function dbQueryCommand(ctx: { args: string[] }): Promise<string> {
   const { schema, dataSourceId } = await fetchSchema(id);
 
   const body: Record<string, unknown> = {};
-  if (filterJsonFlag) {
+  if (filterJsonFlag !== undefined) {
     const raw = filterJsonFlag.startsWith("@")
       ? await readFileText(filterJsonFlag.slice(1), "filter JSON")
       : filterJsonFlag;
@@ -313,6 +264,7 @@ export async function dbQueryCommand(ctx: { args: string[] }): Promise<string> {
     `/data_sources/${dataSourceId}/query`,
     body,
   );
+  for (const row of res.results) await completeProperties(row);
 
   const format = chooseFormat(flags.get("format") as Format | undefined, {
     isTty: isStdoutTty(),
@@ -348,9 +300,7 @@ function parseOptionList(raw: string, propName: string): Array<{ name: string }>
   // Quote-aware split, matching what multi_select filter values already accept,
   // so an option name containing a comma (`"Bug, Regression"`) stays one option
   // instead of being torn into two garbage options with stray quote characters.
-  for (const part of splitQuotedCsv(raw)) {
-    const name = part.trim();
-    if (name.length === 0) continue;
+  for (const name of splitList(raw)) {
     if (seen.has(name)) {
       throw new NotionCliError(
         ErrorCode.USAGE,
@@ -441,7 +391,7 @@ export async function dbCreateCommand(ctx: { args: string[] }): Promise<string> 
 
   // --schema-json: wholesale replacement (escape hatch)
   const schemaJson = flags.get("schema-json");
-  if (schemaJson) {
+  if (schemaJson !== undefined) {
     const raw = schemaJson.startsWith("@")
       ? await readFileText(schemaJson.slice(1), "schema JSON")
       : schemaJson;
@@ -520,7 +470,7 @@ export async function dbUpdateCommand(ctx: { args: string[] }): Promise<string> 
     payload.title = [{ type: "text", text: { content: title, link: null } }];
   }
 
-  const properties: Record<string, unknown> = {};
+  let properties: Record<string, unknown> = {};
 
   // Two schema flags naming the same column silently resolved by write order:
   // `--remove-prop X --rename-prop X=Y` renamed X instead of removing it, and
@@ -564,7 +514,7 @@ export async function dbUpdateCommand(ctx: { args: string[] }): Promise<string> 
   }
 
   const schemaJson = flags.get("schema-json");
-  if (schemaJson) {
+  if (schemaJson !== undefined) {
     const raw = schemaJson.startsWith("@")
       ? await readFileText(schemaJson.slice(1), "schema JSON")
       : schemaJson;
@@ -597,7 +547,18 @@ export async function dbUpdateCommand(ctx: { args: string[] }): Promise<string> 
     );
   }
 
-  if (getBooleanFlag(flags, "dry-run")) {
+  const dryRun = getBooleanFlag(flags, "dry-run");
+  let target: { databaseId: string; dataSourceId: string } | undefined;
+  if (hasPropertyChanges) {
+    const { schema, ...ids } = await fetchSchema(id);
+    checkColumnChanges(schema, repeated);
+    properties = Object.fromEntries(Object.entries(properties).map(([name, change]) => [writeKey(name, schema[name]), change]));
+    target = ids;
+  } else if (!dryRun) {
+    target = await resolveDatabase(id);
+  }
+
+  if (dryRun) {
     return renderJson({ action: "db update", dbId: id, payload: { ...payload, ...(hasPropertyChanges ? { properties } : {}) } });
   }
 
@@ -605,20 +566,47 @@ export async function dbUpdateCommand(ctx: { args: string[] }): Promise<string> 
 
   // Database-level changes (title, icon, etc.) go to /databases/{id}
   if (Object.keys(payload).length > 0) {
-    const res = await notionRequest<{ id: string; url?: string }>("PATCH", `/databases/${id}`, payload);
+    const res = await notionRequest<{ id: string; url?: string }>("PATCH", `/databases/${target!.databaseId}`, payload);
     result.id = res.id;
     result.url = res.url;
   }
 
   // Schema changes (add/remove/rename properties) go to /data_sources/{dsId}
   if (hasPropertyChanges) {
-    const dsId = await resolveDataSourceId(id);
-    const res = await notionRequest<{ id: string }>("PATCH", `/data_sources/${dsId}`, { properties });
+    const res = await notionRequest<{ id: string }>("PATCH", `/data_sources/${target!.dataSourceId}`, { properties });
     result.dataSourceId = res.id;
-    if (!result.id) result.id = id;
+    if (!result.id) result.id = target!.databaseId;
   }
 
   return renderJson(result);
+}
+
+/**
+ * Compare --add-prop, --remove-prop and --rename-prop with the columns that
+ * exist. Notion takes an "added" column whose name is already in use as a
+ * change of that column's type, which empties it in every row.
+ */
+function checkColumnChanges(schema: Schema, repeated: Map<string, string[]>): void {
+  const columns = Object.keys(schema);
+  for (const spec of repeated.get("add-prop") ?? []) {
+    const { name } = parseColumnSpec(spec);
+    if (!columns.includes(name)) continue;
+    throw new NotionCliError(
+      ErrorCode.INVALID_PROPERTY,
+      `Column '${name}' already exists (${schema[name]!.type}); --add-prop would replace it and lose its data`,
+      { suggestions: ["To change an existing column on purpose, use --schema-json."] },
+    );
+  }
+  const named = [
+    ...(repeated.get("remove-prop") ?? []),
+    ...(repeated.get("rename-prop") ?? []).map((spec) => spec.slice(0, spec.indexOf("="))),
+  ].map((name) => name.trim());
+  for (const name of named) {
+    if (columns.includes(name) || Object.values(schema).some((prop) => prop.id === name)) continue;
+    throw new NotionCliError(ErrorCode.INVALID_PROPERTY, `Database has no column '${name}'`, {
+      suggestions: [`Its columns: ${columns.join(", ")}`],
+    });
+  }
 }
 
 export async function dbRowGetCommand(ctx: { args: string[] }): Promise<string> {
@@ -629,9 +617,10 @@ export async function dbRowGetCommand(ctx: { args: string[] }): Promise<string> 
   rejectExtraPositionals(positional, 1);
   const id = resolvePageId(positional[0]!);
   const page = await fetchWith404Hint(
-    () => notionRequest<{ properties: Record<string, unknown> }>("GET", `/pages/${id}`),
+    () => notionRequest<PageObject>("GET", `/pages/${id}`),
     `Database row ${id}`,
   );
+  await completeProperties(page);
   const childBlocks = await fetchBlockTree(id);
   const format = chooseFormat(flags.get("format") as Format | undefined, {
     isTty: isStdoutTty(),
@@ -641,16 +630,7 @@ export async function dbRowGetCommand(ctx: { args: string[] }): Promise<string> 
   if (format !== "md") {
     throw new NotionCliError(ErrorCode.USAGE, `db row get does not support --format ${format}. Use md or json.`);
   }
-
-  const frontmatter: YamlObject = { notion_id: id };
-  for (const [name, value] of Object.entries(page.properties)) {
-    // See page.ts: reserved keys are sync metadata and must not be
-    // clobbered by a DB property of the same name.
-    if (RESERVED_FRONTMATTER_KEYS.has(name)) continue;
-    const rendered = renderProperty(value);
-    if (rendered !== null && rendered !== undefined) frontmatter[name] = rendered;
-  }
-  return `---\n${stringifyYaml(frontmatter)}\n---\n\n${blocksToMarkdown(childBlocks)}`;
+  return renderPageMarkdown(page, childBlocks);
 }
 
 export async function dbRowCreateCommand(ctx: { args: string[] }): Promise<string> {
@@ -660,21 +640,21 @@ export async function dbRowCreateCommand(ctx: { args: string[] }): Promise<strin
   }
   rejectExtraPositionals(positional, 1);
   const dbId = resolvePageId(positional[0]!);
-  const { schema } = await fetchSchema(dbId);
+  const { schema, dataSourceId } = await fetchSchema(dbId);
 
   const properties: Record<string, unknown> = {};
   const propJson = flags.get("prop-json");
-  if (propJson) {
+  if (propJson !== undefined) {
     Object.assign(properties, parseJsonObject(propJson, "--prop-json"));
   }
   for (const raw of repeated.get("prop") ?? []) {
     const { key, value } = parsePropertyFlag(raw);
-    properties[key] = parseProperty(schema, key, value);
+    properties[writeKey(key, schema[key])] = parseProperty(schema, key, value);
   }
 
   let children: Block[] | undefined;
   const fromFile = flags.get("from");
-  if (fromFile) {
+  if (fromFile !== undefined) {
     let raw: string;
     if (fromFile === "-") {
       raw = await readStdinBounded();
@@ -685,31 +665,27 @@ export async function dbRowCreateCommand(ctx: { args: string[] }): Promise<strin
     children = markdownToBlocks(body);
   }
 
-  // Notion accepts at most 100 children per request, so anything beyond the
-  // first chunk goes in a follow-up append — same split `page create` does.
-  // Sending the whole array made the API reject the request outright, so a
-  // >100-block file created no row at all.
-  const firstChunk = children ? children.slice(0, 100) : undefined;
-  const overflow = children ? children.slice(100) : [];
+  // What does not fit in one request goes in follow-up appends, as in `page create`.
+  const { first, rest } = splitForCreate(children ?? []);
 
   const payload: Record<string, unknown> = {
-    parent: { database_id: dbId },
+    parent: { type: "data_source_id", data_source_id: dataSourceId },
     properties,
   };
-  if (firstChunk) payload.children = firstChunk;
+  if (first.length > 0) payload.children = first;
 
   if (getBooleanFlag(flags, "dry-run")) {
     return renderJson({ action: "db row create", payload: { ...payload, ...(children ? { children } : {}) } });
   }
   const created = await notionRequest<{ id: string; url: string }>("POST", "/pages", payload);
-  if (overflow.length > 0) {
+  if (rest.length > 0) {
     try {
-      await appendBlocksChunked(created.id, overflow);
+      await appendBlocksChunked(created.id, rest);
     } catch (err) {
       const detail = err instanceof NotionCliError ? err.message : String(err);
       throw new NotionCliError(
         ErrorCode.API_ERROR,
-        `Row was created but only the first ${firstChunk!.length} blocks were written: ${detail}`,
+        `Row was created but only part of its content was written: ${detail}`,
         {
           suggestions: [
             `The partially-written row is ${created.url} (id ${created.id}).`,
@@ -739,14 +715,16 @@ export async function dbRowUpdateCommand(ctx: { args: string[] }): Promise<strin
   if (!parentDbId) {
     throw new NotionCliError(ErrorCode.USAGE, `Page ${pageId} is not a database row. Use 'page update' for non-database pages.`);
   }
-  const { schema } = await fetchSchema(parentDbId);
+  const schema = page.parent.data_source_id
+    ? await fetchDataSourceSchema(page.parent.data_source_id)
+    : (await fetchSchema(parentDbId)).schema;
 
   const properties: Record<string, unknown> = {};
   const propJson = flags.get("prop-json");
-  if (propJson) Object.assign(properties, parseJsonObject(propJson, "--prop-json"));
+  if (propJson !== undefined) Object.assign(properties, parseJsonObject(propJson, "--prop-json"));
   for (const raw of repeated.get("prop") ?? []) {
     const { key, value } = parsePropertyFlag(raw);
-    properties[key] = parseProperty(schema, key, value);
+    properties[writeKey(key, schema[key])] = parseProperty(schema, key, value);
   }
 
   if (Object.keys(properties).length === 0) {

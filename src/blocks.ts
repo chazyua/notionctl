@@ -18,7 +18,8 @@
  */
 
 import { notionRequest } from "./http.js";
-import type { Block } from "./markdown/types.js";
+import type { Block, RichText } from "./markdown/types.js";
+import { splitLongRuns } from "./markdown/tokenizer.js";
 
 /**
  * Block types we recurse into in "content" mode. This is every block type
@@ -31,7 +32,7 @@ import type { Block } from "./markdown/types.js";
 const CONTENT_BLOCK_TYPES = new Set([
   "bulleted_list_item", "numbered_list_item", "to_do", "table",
   "toggle", "callout", "quote",
-  "heading_1", "heading_2", "heading_3",
+  "heading_1", "heading_2", "heading_3", "heading_4",
   "paragraph",
   "column_list", "column",
 ]);
@@ -55,4 +56,78 @@ export async function fetchBlockTree(
     }
   }
   return res.results;
+}
+
+/**
+ * Block types Markdown can express, so a replace may delete the original and
+ * rebuild it from the file. Everything else is left in place: deleting a
+ * `child_page` trashes the page itself, deleting an original `synced_block`
+ * takes its content off every page that mirrors it, and a type added to Notion
+ * after this list was written is safer kept than destroyed.
+ */
+const REBUILDABLE_TYPES = new Set([
+  "paragraph", "heading_1", "heading_2", "heading_3", "heading_4",
+  "bulleted_list_item", "numbered_list_item", "to_do", "toggle", "quote",
+  "code", "divider", "callout", "table", "table_row", "equation",
+  "bookmark", "link_preview", "embed", "image", "video", "file", "pdf", "audio",
+  "column_list", "column", "table_of_contents", "breadcrumb",
+]);
+
+export function isLiveReference(block: Block): boolean {
+  return !REBUILDABLE_TYPES.has(block.type);
+}
+
+/**
+ * Work out how to remove a block without taking a preserved one with it.
+ * Deleting a container deletes its whole subtree, so a sub-page inside a toggle
+ * was trashed even though a top-level one was carefully kept. A container that
+ * holds something to preserve stays, and only the rest of its content goes.
+ */
+export async function planRemoval(blocks: Block[]): Promise<{ remove: Block[]; kept: Block[]; retained: number }> {
+  const remove: Block[] = [];
+  const kept: Block[] = [];
+  let retained = 0;
+  for (const block of blocks) {
+    if (isLiveReference(block)) {
+      kept.push(block);
+      continue;
+    }
+    // A table holds only rows, so there is nothing to look for in one.
+    if (block.has_children && block.type !== "table") {
+      const { results } = await notionRequest<{ results: Block[] }>("GET", `/blocks/${block.id}/children`);
+      const inner = await planRemoval(results);
+      if (inner.kept.length > 0) {
+        remove.push(...inner.remove);
+        kept.push(...inner.kept);
+        retained += inner.retained + 1;
+        continue;
+      }
+    }
+    remove.push(block);
+  }
+  return { remove, kept, retained };
+}
+
+/**
+ * Reduce rich text from the shape Notion returns to the one it accepts. The
+ * two differ for mentions: a user comes back with name, type and e-mail, and
+ * sending those is rejected — which failed the whole block, or the whole page.
+ * And runs written in 2000-character pieces come back joined into one.
+ */
+export function writableRichText<T extends { type: string }>(runs: T[]): T[] {
+  const writable = runs.map((run) => {
+    if (run.type !== "mention") return run;
+    const { mention, annotations, plain_text, href } = run as unknown as Extract<RichText, { type: "mention" }>;
+    const kind = mention.type as string;
+    const value = (mention as unknown as Record<string, { id?: string }>)[kind];
+    const target = kind === "date" ? value
+      : ["user", "page", "database"].includes(kind) && value?.id ? { id: value.id }
+      : undefined;
+    // Link previews and the like exist only on the way out; keep text and link.
+    if (target === undefined) {
+      return { type: "text", text: { content: plain_text, link: href ? { url: href } : null }, annotations, plain_text, href };
+    }
+    return { type: "mention", mention: { type: kind, [kind]: target }, annotations, plain_text, href };
+  });
+  return splitLongRuns(writable as unknown as RichText[]) as unknown as T[];
 }

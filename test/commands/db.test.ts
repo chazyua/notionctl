@@ -564,7 +564,8 @@ describe("dbUpdateCommand — property removal requires --yes", () => {
           status: 200, headers: { "content-type": "application/json" },
         });
       }
-      return new Response(JSON.stringify({ id: DB_ID, data_sources: [{ id: DS_ID }] }), {
+      const column = { type: "rich_text" };
+      return new Response(JSON.stringify({ id: DB_ID, data_sources: [{ id: DS_ID }], properties: { Notes: column, Owner: column, Old: column } }), {
         status: 200, headers: { "content-type": "application/json" },
       });
     };
@@ -667,6 +668,7 @@ describe("dbRowGetCommand — reserved frontmatter keys are not overwritten by D
       if (url.includes("/pages/")) {
         return new Response(JSON.stringify({
           id: REAL_ID,
+          parent: { type: "data_source_id", database_id: ATTACKER_ID },
           properties: {
             notion_id: { type: "rich_text", rich_text: [{ plain_text: ATTACKER_ID }] },
             notion_synced_at: { type: "date", date: { start: "9999-12-31" } },

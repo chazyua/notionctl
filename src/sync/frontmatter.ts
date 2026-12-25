@@ -18,6 +18,8 @@ export interface ExtractedFrontmatter {
    * file that simply has no front-matter, which is a legitimate first sync.
    */
   malformed?: string;
+  /** The front-matter lines exactly as written, without the delimiters. */
+  raw?: string;
 }
 
 export function extractFrontmatter(input: string): ExtractedFrontmatter {
@@ -44,7 +46,7 @@ export function extractFrontmatter(input: string): ExtractedFrontmatter {
   }
 
   const body = lines.slice(closeIdx + 1).join("\n").replace(/^[\n\r]+/, "");
-  return { data, body };
+  return { data, body, raw: yamlContent };
 }
 
 function findClosingDelimiter(lines: string[]): number {
@@ -54,10 +56,27 @@ function findClosingDelimiter(lines: string[]): number {
   return -1;
 }
 
-export function reinsertFrontmatter(data: YamlObject, body: string): string {
-  if (Object.keys(data).length === 0) return body;
-  const yaml = stringifyYaml(data);
-  return `---\n${yaml}\n---\n\n${body}`;
+/**
+ * Set the sync keys, leaving every other front-matter line as the user wrote
+ * it. Re-serialising parsed values loses comments, `1.10` and `01234`.
+ */
+export function updateSyncKeys(
+  raw: string | undefined,
+  keys: { notion_id: string; notion_hash?: string; notion_synced_at?: string },
+  body: string,
+): string {
+  const eol = /\r(?:\n|$)/.test(raw || body) ? "\r\n" : "\n";
+  const pending = new Map(Object.entries(keys).filter(([, v]) => v !== undefined) as Array<[string, string]>);
+  const lines: string[] = [];
+  for (const line of raw ? raw.replace(/\r$/, "").split(/\r?\n/) : []) {
+    const key = /^\s*"?(notion_id|notion_hash|notion_synced_at)"?\s*:/.exec(line)?.[1];
+    if (key === undefined) { lines.push(line); continue; }
+    const value = pending.get(key);
+    if (value !== undefined) lines.push(stringifyYaml({ [key]: value }));
+    pending.delete(key);
+  }
+  for (const [key, value] of pending) lines.push(stringifyYaml({ [key]: value }));
+  return ["---", ...lines, "---", "", ""].join(eol) + body;
 }
 
 /**

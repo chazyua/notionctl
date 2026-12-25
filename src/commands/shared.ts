@@ -181,6 +181,50 @@ export function rejectExtraPositionals(positional: string[], expected: number): 
   throw new NotionCliError(ErrorCode.USAGE, `Unexpected argument: ${extra}.${hint}`);
 }
 
+/** Accepted by every command, whether or not it has a use for them. */
+const GLOBAL_FLAGS = [
+  "format", "dry-run", "verbose", "quiet", "no-color", "yes", "debug", "help",
+];
+
+/** Flags each command reads, on top of the global ones. */
+const COMMAND_FLAGS: Record<string, string[]> = {
+  "search": ["type"],
+  "api": ["body"],
+  "page create": ["parent", "title", "from"],
+  "page append": ["from"],
+  "page update": ["title", "from", "force"],
+  "page sync": ["parent", "force"],
+  "page find-replace": ["find", "replace"],
+  "page duplicate": ["parent", "title"],
+  "page move": ["to"],
+  "db create": ["parent", "title", "prop", "schema-json"],
+  "db update": ["title", "add-prop", "remove-prop", "rename-prop", "schema-json"],
+  "db query": ["filter", "filter-json", "sort"],
+  "db row create": ["prop", "prop-json", "from"],
+  "db row update": ["prop", "prop-json"],
+  "block children": ["recursive"],
+  "block append": ["from", "after"],
+  "block update": ["prop-json"],
+  "file upload": ["parent"],
+  "comment add": ["text"],
+  "auth login": ["client-id", "client-secret", "port"],
+};
+
+/**
+ * Refuse a flag the command does not have. Ignored, a typo such as
+ * `db query --filters` ran the command without the filter.
+ */
+export function rejectUnknownFlags(command: string, args: string[]): void {
+  const known = [...(COMMAND_FLAGS[command] ?? []), ...GLOBAL_FLAGS];
+  const { flags, repeated } = parseFlags(args);
+  for (const name of [...flags.keys(), ...repeated.keys()]) {
+    if (known.includes(name)) continue;
+    throw new NotionCliError(ErrorCode.USAGE, `Unknown flag for '${command}': --${name}`, {
+      suggestions: [`Flags it accepts: ${known.map((f) => `--${f}`).join(", ")}`],
+    });
+  }
+}
+
 const REPEATABLE_FLAGS = new Set([
   "prop",
   "sort",
@@ -244,11 +288,20 @@ export function parseFlags(args: string[]): ParsedFlags {
   return { flags, repeated, positional };
 }
 
+/**
+ * Resolve an id for a command that acts on a *block*. A link copied from a
+ * block is the page's URL with the block id as its fragment.
+ */
+export function resolveBlockId(input: string): string {
+  const fragment = /#([0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.exec(input.trim());
+  return resolvePageId(fragment ? fragment[1]! : input);
+}
+
 export function resolvePageId(input: string): string {
   let raw = input.trim().split("#")[0]!;  // strip #block-anchor fragments
   raw = raw.split("?")[0]!;              // strip ?query-string parameters
   raw = raw.replace(/\/+$/, "");         // strip trailing slashes
-  const urlMatch = /notion\.(?:so|site)\/(?:[^/]+\/)*([^/?#]+)$/.exec(raw);
+  const urlMatch = /notion\.(?:so|site|com)\/(?:[^/]+\/)*([^/?#]+)$/.exec(raw);
   if (urlMatch) raw = urlMatch[1]!;
   const lastDash = raw.lastIndexOf("-");
   if (lastDash !== -1 && raw.length - lastDash === 33) raw = raw.slice(lastDash + 1);
@@ -412,4 +465,32 @@ export async function fetchWith404Hint<T>(
     }
     throw err;
   }
+}
+
+/**
+ * Resolve a database id, or the id of one of its data sources, to both.
+ *
+ * Schema and rows live on the data source, and `search --type db` prints data
+ * source ids in its JSON — so a caller passing one straight to `db query` was
+ * told the database did not exist or was not shared.
+ */
+export async function resolveDatabase(id: string): Promise<{ databaseId: string; dataSourceId: string }> {
+  try {
+    const db = await notionRequest<{ data_sources?: Array<{ id: string }> }>("GET", `/databases/${id}`);
+    const ds = db.data_sources?.[0];
+    if (!ds) {
+      throw new NotionCliError(
+        ErrorCode.API_ERROR,
+        `Database ${id} has no data sources — cannot resolve schema.`,
+      );
+    }
+    return { databaseId: id, dataSourceId: ds.id };
+  } catch (err) {
+    if (!(err instanceof NotionCliError) || err.code !== ErrorCode.NOT_FOUND) throw err;
+  }
+  const source = await fetchWith404Hint(
+    () => notionRequest<{ parent?: { database_id?: string } }>("GET", `/data_sources/${id}`),
+    `Database ${id}`,
+  );
+  return { databaseId: source.parent?.database_id ?? id, dataSourceId: id };
 }

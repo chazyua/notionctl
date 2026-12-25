@@ -7,21 +7,32 @@
  * (from --from file or stdin) and convert to blocks.
  */
 
-import { open, rename, realpath, rm } from "node:fs/promises";
+import { open, rename, realpath, rm, stat } from "node:fs/promises";
 import { resolve, sep } from "node:path";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { extractFrontmatter, frontmatterBody, malformedFrontmatterError, reinsertFrontmatter } from "../sync/frontmatter.js";
+import { extractFrontmatter, frontmatterBody, malformedFrontmatterError, updateSyncKeys } from "../sync/frontmatter.js";
 import { classifySyncState, computeContentHash, SyncState, RESERVED_FRONTMATTER_KEYS } from "../sync/sync.js";
-import { notionRequest, appendBlocksChunked } from "../http.js";
-import { blocksToMarkdown, markdownToBlocks } from "../markdown/index.js";
-import type { Block } from "../markdown/index.js";
+import { notionRequest, appendBlocksChunked, splitForCreate } from "../http.js";
+import { blocksToMarkdown, markdownToBlocks, splitLongText, MEDIA_TYPES } from "../markdown/index.js";
+import type { Block, RichText } from "../markdown/index.js";
+import { writeKey } from "../properties/parse.js";
 import { renderProperty } from "../properties/render.js";
+import { completeProperties } from "../properties/complete.js";
 import { stringifyYaml, type YamlObject } from "../utils/yaml.js";
-import { resolvePageId, parseFlags, getBooleanFlag, fetchWith404Hint, readStdinBounded, readFileText, rejectExtraPositionals } from "./shared.js";
-import { fetchBlockTree } from "../blocks.js";
-import { NotionCliError, ErrorCode } from "../errors.js";
+import { resolvePageId, parseFlags, getBooleanFlag, fetchWith404Hint, readStdinBounded, readFileText, rejectExtraPositionals, resolveDatabase } from "./shared.js";
+import { fetchBlockTree, isLiveReference, planRemoval, writableRichText } from "../blocks.js";
+
+import { NotionCliError, ErrorCode, stripControlChars } from "../errors.js";
 import { renderJson, chooseFormat, isStdoutTty, type Format } from "../output.js";
+
+/** The page fields the Markdown rendering reads. */
+export interface PageObject {
+  id: string;
+  properties: Record<string, unknown>;
+  parent: { type?: string; database_id?: string };
+  last_edited_time?: string;
+}
 
 export async function pageGetCommand(ctx: { args: string[] }): Promise<string> {
   const { flags, positional } = parseFlags(ctx.args);
@@ -32,16 +43,10 @@ export async function pageGetCommand(ctx: { args: string[] }): Promise<string> {
   const id = resolvePageId(positional[0]!);
 
   const page = await fetchWith404Hint(
-    () => notionRequest<{
-      id: string;
-      object: string;
-      properties: Record<string, unknown>;
-      parent: { type: string; database_id?: string };
-      url: string;
-      last_edited_time?: string;
-    }>("GET", `/pages/${id}`),
+    () => notionRequest<PageObject>("GET", `/pages/${id}`),
     `Page ${id}`,
   );
+  await completeProperties(page);
 
   const childBlocks = await fetchBlockTree(id);
 
@@ -55,7 +60,15 @@ export async function pageGetCommand(ctx: { args: string[] }): Promise<string> {
   if (format !== "md") {
     throw new NotionCliError(ErrorCode.USAGE, `page get does not support --format ${format}. Use md or json.`);
   }
+  return renderPageMarkdown(page, childBlocks);
+}
 
+/**
+ * A page as the Markdown file `page sync` works with. `db row get` prints the
+ * same thing: without the hash and timestamp, syncing its output skipped drift
+ * detection and overwrote whatever had been edited in Notion meanwhile.
+ */
+export function renderPageMarkdown(page: PageObject, childBlocks: Block[]): string {
   // API 2025-09-03+ returns parent.type = "data_source_id" for DB rows but
   // still includes the database_id field. Use field presence (not type string)
   // to detect database pages, matching the pattern in db.ts.
@@ -134,7 +147,7 @@ async function detectParentKey(parentId: string): Promise<"page_id" | "database_
 async function readInputMarkdown(flags: Map<string, string>): Promise<string> {
   const fromFile = flags.get("from");
   // Support --from - as explicit stdin alias
-  if (fromFile && fromFile !== "-") return readFileText(fromFile, "input markdown");
+  if (fromFile !== undefined && fromFile !== "-") return readFileText(fromFile, "input markdown");
   if (fromFile === "-" || !process.stdin.isTTY) return readStdinBounded();
   return "";
 }
@@ -187,26 +200,15 @@ export function stripLeadingTitleHeading(body: string, title: string): string {
  *     than no warning at all. Counting `has_children` costs no extra API
  *     calls, unlike walking the tree.
  */
-/**
- * Blocks whose id IS the thing they point at, so deleting the block deletes the
- * page or database itself along with everything inside it. A replace must leave
- * these alone: the reference stays on the page, and nothing is trashed.
- * `page duplicate` already refuses to copy these for the same reason.
- */
-const LIVE_REFERENCE_TYPES = new Set(["child_page", "child_database"]);
-
-export function isLiveReference(block: Block): boolean {
-  return LIVE_REFERENCE_TYPES.has(block.type);
-}
-
-function warnAboutPreservedReferences(action: string, kept: Block[]): void {
+function warnAboutPreservedReferences(action: string, kept: Block[], retained: number): void {
   if (kept.length === 0) return;
   const names = kept
     .map((b) => (b as unknown as Record<string, { title?: string }>)[b.type]?.title)
     .filter((t): t is string => typeof t === "string" && t.length > 0);
-  const detail = names.length > 0 ? ` (${names.join(", ")})` : "";
+  const detail = names.length > 0 ? ` (${stripControlChars(names.join(", "))})` : "";
   process.stderr.write(
-    `notionctl: ${action} kept ${kept.length} sub-page/sub-database link(s)${detail} that markdown cannot recreate. Deleting those blocks would move the sub-pages themselves to the trash, so they are left in place — reorder or remove them in Notion.\n`,
+    `notionctl: ${action} keeps ${kept.length} block(s)${detail} that markdown cannot recreate: ${[...new Set(kept.map((b) => b.type))].join(", ")}. `
+    + `Deleting a sub-page's block would move the sub-page itself to the trash, so these are left in place${retained > 0 ? `, along with the ${retained} toggle(s), column(s) or other block(s) around them` : ""} — reorder or remove them in Notion.\n`,
   );
 }
 
@@ -246,7 +248,7 @@ function assertReplacementNotEmpty(
 function warnAboutDestructiveReplace(action: string, existing: Block[]): void {
   const hostedMedia = existing.filter((b) => {
     const t = b.type;
-    if (t !== "image" && t !== "video" && t !== "file" && t !== "pdf") return false;
+    if (!MEDIA_TYPES.has(t)) return false;
     const media = (b as any)[t];
     if (!media) return false;
     return media.type === "file" || media.type === "file_upload";
@@ -256,12 +258,90 @@ function warnAboutDestructiveReplace(action: string, existing: Block[]): void {
       `notionctl: ${action} will DELETE ${hostedMedia.length} Notion-hosted media block(s) (uploaded files/images/videos/pdfs). These cannot be recreated from markdown and will need to be re-uploaded manually. Use 'notionctl file upload' after the update, or use 'page append' for additive edits that preserve existing attachments.\n`,
     );
   }
+  const styled = existing.filter((b) => {
+    const data = (b as any)[b.type] as { color?: string; rich_text?: RichText[] } | undefined;
+    // A callout's own colour is written to the file; every other block's is not.
+    return (b.type !== "callout" && (data?.color ?? "default") !== "default")
+      || (data?.rich_text ?? []).some((r) => r.annotations?.underline || (r.annotations?.color ?? "default") !== "default");
+  });
+  if (styled.length > 0) {
+    process.stderr.write(
+      `notionctl: ${action} will lose text colour, highlight or underline in ${styled.length} block(s) — Markdown has no form for them.\n`,
+    );
+  }
   const withChildren = existing.filter((b) => (b as any).has_children === true);
   if (withChildren.length > 0) {
     process.stderr.write(
       `notionctl: ${action} will DELETE ${withChildren.length} block(s) that have nested children (toggles, callouts, columns, list items). Their entire subtree goes with them — including any Notion-hosted media inside, which is not counted above and cannot be recreated from markdown.\n`,
     );
   }
+}
+
+/** The name of a page's title property and the text in it. */
+function titleOf(properties: Record<string, unknown> | undefined): { key: string; runs: RichRun[] } | undefined {
+  for (const [key, value] of Object.entries(properties ?? {})) {
+    const prop = value as { type?: string; title?: RichRun[] };
+    if (prop?.type === "title") return { key, runs: prop.title ?? [] };
+  }
+  return undefined;
+}
+
+/**
+ * Title and body to write for a file that replaces a page. A file made from a
+ * database row carries the row's name under its title column, so a leading H1
+ * in it is content, not a new name.
+ */
+function replacementTitle(
+  page: PageObject,
+  frontmatter: Record<string, unknown>,
+  body: string,
+): { title: string; syncBody: string; explicit: boolean } {
+  // A title column literally called `title` is what extractSyncTitle reads.
+  if (carriesRowName(page, frontmatter) && titleOf(page.properties)!.key !== "title") {
+    return { title: "", syncBody: body, explicit: false };
+  }
+  return extractSyncTitle(frontmatter, body);
+}
+
+function carriesRowName(page: PageObject, frontmatter: Record<string, unknown>): boolean {
+  const key = page.parent?.database_id ? titleOf(page.properties)?.key : undefined;
+  return key !== undefined && key in frontmatter;
+}
+
+/**
+ * Replace a page's content. New blocks go in before the old ones come out, so
+ * a failure never leaves the page empty; the error says which state it is in.
+ */
+async function replaceContent(
+  action: string,
+  pageId: string,
+  existing: Block[],
+  newBlocks: Block[],
+  finish: string,
+): Promise<{ deleted: number }> {
+  const { remove, kept, retained } = await planRemoval(existing);
+  warnAboutDestructiveReplace(action, remove);
+  warnAboutPreservedReferences(action, kept, retained);
+  let deleted = 0;
+  let written = false;
+  try {
+    await appendBlocksChunked(pageId, newBlocks);
+    written = true;
+    for (const b of remove) {
+      await notionRequest("DELETE", `/blocks/${b.id}`);
+      deleted++;
+    }
+  } catch (err) {
+    if (!(err instanceof NotionCliError)) throw err;
+    const state = written
+      ? `The new content is on the page, but ${remove.length - deleted} of ${remove.length} old block(s) are still there too.`
+      : "The page's original content is untouched; part of the new content may have been added below it.";
+    throw new NotionCliError(err.code, `${err.message} — ${action} stopped part-way. ${state}`, {
+      suggestions: [finish, ...err.suggestions],
+      cause: err,
+    });
+  }
+  return { deleted };
 }
 
 export async function pageCreateCommand(ctx: { args: string[] }): Promise<string> {
@@ -283,8 +363,7 @@ export async function pageCreateCommand(ctx: { args: string[] }): Promise<string
   bodyMd = stripLeadingTitleHeading(bodyMd, title);
   const blocks = bodyMd.length > 0 ? markdownToBlocks(bodyMd) : [];
 
-  const firstChunk = blocks.slice(0, 100);
-  const overflow = blocks.slice(100);
+  const { first: firstChunk, rest: overflow } = splitForCreate(blocks);
 
   // For both regular pages and DB rows, the title property id is always
   // `title`, so keying the PATCH by that id works even when the user
@@ -305,7 +384,10 @@ export async function pageCreateCommand(ctx: { args: string[] }): Promise<string
     return renderJson({ action: "page create", payload: { ...payload, children: blocks } });
   }
 
-  const created = await notionRequest<{ id: string; url: string }>("POST", "/pages", payload);
+  const created = await fetchWith404Hint(
+    () => notionRequest<{ id: string; url: string }>("POST", "/pages", payload),
+    `Parent ${parentId}`,
+  );
   if (overflow.length > 0) {
     try {
       await appendBlocksChunked(created.id, overflow);
@@ -348,7 +430,7 @@ export async function pageAppendCommand(ctx: { args: string[] }): Promise<string
     return renderJson({ action: "page append", blockId: id, blocks });
   }
 
-  const res = await appendBlocksChunked(id, blocks);
+  const res = await fetchWith404Hint(() => appendBlocksChunked(id, blocks), `Page ${id}`);
   return renderJson(res);
 }
 
@@ -364,7 +446,7 @@ export async function pageUpdateCommand(ctx: { args: string[] }): Promise<string
   // page create/append where piped stdin is the primary input, page update
   // replaces ALL blocks — auto-reading empty stdin in non-TTY contexts would
   // silently destroy content (e.g. `page update <id> --title "X"` in a script).
-  const hasFrom = !!flags.get("from");
+  const hasFrom = flags.has("from");
 
   if (!title && !hasFrom) {
     throw new NotionCliError(ErrorCode.USAGE, "Usage: notionctl page update <id> [--title <text>] [--from file.md]\nProvide at least --title or --from.");
@@ -377,7 +459,8 @@ export async function pageUpdateCommand(ctx: { args: string[] }): Promise<string
   let resolvedTitle = title;
   let newBlocks: ReturnType<typeof markdownToBlocks> | null = null;
   if (hasFrom) {
-    const raw = stripFrontmatter(await readInputMarkdown(flags), inputLabel(flags), true);
+    const input = await readInputMarkdown(flags);
+    const raw = stripFrontmatter(input, inputLabel(flags), true);
     let bodyForBlocks = raw;
     if (!resolvedTitle) {
       // No explicit --title: use the leading H1 as the new title and strip
@@ -386,7 +469,12 @@ export async function pageUpdateCommand(ctx: { args: string[] }): Promise<string
       // leading heading really is `# Untitled` collided with the sentinel, so
       // the page kept its old name and the H1 stayed in the body as a duplicate.
       const { title: h1Title, syncBody, explicit } = extractSyncTitle({}, raw);
-      if (explicit) {
+      const { data } = extractFrontmatter(input);
+      // In a file made from a database row the leading H1 is content — see
+      // replacementTitle. Only a file with front-matter can be one.
+      const isRowFile = explicit && Object.keys(data).length > 0
+        && carriesRowName(await fetchPage(id), data);
+      if (explicit && !isRowFile) {
         resolvedTitle = h1Title;
         bodyForBlocks = syncBody;
       }
@@ -412,38 +500,33 @@ export async function pageUpdateCommand(ctx: { args: string[] }): Promise<string
   // title included.
   let existing: { results: Block[] } | null = null;
   if (newBlocks !== null) {
-    existing = await notionRequest<{ results: Block[] }>("GET", `/blocks/${id}/children`);
+    existing = await fetchWith404Hint(
+      () => notionRequest<{ results: Block[] }>("GET", `/blocks/${id}/children`),
+      `Page ${id}`,
+    );
     assertReplacementNotEmpty("page update", existing.results, newBlocks, flags);
   }
 
   if (resolvedTitle) {
-    await notionRequest("PATCH", `/pages/${id}`, {
-      properties: { title: { title: [{ type: "text", text: { content: resolvedTitle, link: null } }] } },
-    });
+    const properties = { title: { title: [{ type: "text", text: { content: resolvedTitle, link: null } }] } };
+    await fetchWith404Hint(() => notionRequest("PATCH", `/pages/${id}`, { properties }), `Page ${id}`);
     result["title"] = resolvedTitle;
   }
 
   if (newBlocks !== null && existing !== null) {
-    warnAboutDestructiveReplace("page update", existing.results);
-    // Append the replacement content BEFORE deleting the old blocks. Deleting
-    // first meant any failure in the append (a block Notion rejects, a dropped
-    // connection, exhausted retries) left the page empty with the original
-    // content already gone. Appending first costs nothing on the happy path —
-    // the old blocks are deleted by id straight after, so the final block set
-    // and its order are identical — and a mid-flight failure now leaves the
-    // user's original content intact rather than destroyed.
-    await appendBlocksChunked(id, newBlocks);
-    const keptRefs = existing.results.filter(isLiveReference);
-    warnAboutPreservedReferences("page update", keptRefs);
-    for (const b of existing.results) {
-      if (isLiveReference(b)) continue;   // deleting this trashes the sub-page
-      await notionRequest("DELETE", `/blocks/${b.id}`);
-    }
-    result["deletedBlocks"] = existing.results.length;
+    const { deleted } = await replaceContent(
+      "page update", id, existing.results, newBlocks,
+      "Run the same command again to finish: it replaces everything on the page.",
+    );
+    result["deletedBlocks"] = deleted;
     result["appendedBlocks"] = newBlocks.length;
   }
 
   return renderJson(result);
+}
+
+function fetchPage(id: string): Promise<PageObject> {
+  return fetchWith404Hint(() => notionRequest<PageObject>("GET", `/pages/${id}`), `Page ${id}`);
 }
 
 export async function pageDuplicateCommand(ctx: { args: string[] }): Promise<string> {
@@ -461,22 +544,15 @@ export async function pageDuplicateCommand(ctx: { args: string[] }): Promise<str
     () => notionRequest<{
       id: string;
       properties: Record<string, unknown>;
-      parent: { type: string; page_id?: string; database_id?: string };
+      parent: PageParent;
     }>("GET", `/pages/${sourceId}`),
     `Source page ${sourceId}`,
   );
+  await completeProperties(sourcePage);
   const sourceBlocks = await fetchBlockTree(sourceId);
 
-  // Determine title from source — find the property with type "title"
-  // (for DB rows this is the Name column, not a literal "title" key)
-  let sourceTitle = "Untitled";
-  for (const value of Object.values(sourcePage.properties)) {
-    const prop = value as { type?: string; title?: Array<{ plain_text?: string }> };
-    if (prop.type === "title" && prop.title) {
-      sourceTitle = prop.title.map((t) => t.plain_text ?? "").join("") || "Untitled";
-      break;
-    }
-  }
+  const sourceName = titleOf(sourcePage.properties);
+  const sourceTitle = sourceName?.runs.map((r) => r.plain_text ?? "").join("") || "Untitled";
   const newTitle = flags.get("title") ?? `${sourceTitle} (copy)`;
 
   // Determine parent: --parent flag or same as source
@@ -486,27 +562,25 @@ export async function pageDuplicateCommand(ctx: { args: string[] }): Promise<str
   if (parentFlag) {
     parentId = resolvePageId(parentFlag);
     parentKey = await detectParentKey(parentId);
-  } else if (sourcePage.parent.database_id) {
-    parentId = sourcePage.parent.database_id;
-    parentKey = "database_id";
-  } else if (sourcePage.parent.page_id) {
-    parentId = sourcePage.parent.page_id;
-    parentKey = "page_id";
   } else {
-    throw new NotionCliError(
-      ErrorCode.USAGE,
-      "Source page has no page or database parent (workspace root). Specify --parent explicitly.",
-    );
+    const container = await containingPage(sourcePage.parent);
+    if (container.database_id) {
+      parentId = container.database_id;
+      parentKey = "database_id";
+    } else if (container.page_id) {
+      parentId = container.page_id;
+      parentKey = "page_id";
+    } else {
+      throw new NotionCliError(
+        ErrorCode.USAGE,
+        "Source page has no page or database parent (workspace root). Specify --parent explicitly.",
+      );
+    }
   }
 
   // Block types that cannot be recreated via the public blocks API from a
   // duplication. We filter them out of the duplicate with a warning so the
   // copy still succeeds for the rest of the content.
-  const UNCOPYABLE_TYPES = new Set([
-    "child_page", "child_database", "synced_block", "column_list", "column",
-    "table_of_contents", "breadcrumb", "unsupported",
-  ]);
-  const MEDIA_TYPES = new Set(["image", "video", "file", "pdf"]);
   let droppedBlocks = 0;
   let skippedUploadedFiles = 0;
 
@@ -514,12 +588,15 @@ export async function pageDuplicateCommand(ctx: { args: string[] }): Promise<str
   const sanitizeForCreate = (blocks: Block[]): unknown[] => {
     const out: unknown[] = [];
     for (const b of blocks) {
-      const typeKey = b.type;
-      if (UNCOPYABLE_TYPES.has(typeKey)) {
+      // A link preview only ever comes back from the API; a bookmark is the
+      // nearest thing it accepts.
+      const typeKey = b.type === "link_preview" ? "bookmark" : b.type;
+      // A link to a page can be copied; the others would need their target copied.
+      if (isLiveReference(b) && (b.type as string) !== "link_to_page") {
         droppedBlocks++;
         continue;
       }
-      const typeData = (b as any)[typeKey];
+      const typeData = (b as any)[b.type];
       if (!typeData) {
         droppedBlocks++;
         continue;
@@ -537,9 +614,18 @@ export async function pageDuplicateCommand(ctx: { args: string[] }): Promise<str
       }
       // Deep-clone the type data and strip null values
       const cleaned = JSON.parse(JSON.stringify(typeData, (_k, v) => v === null ? undefined : v));
+      for (const key of ["rich_text", "caption"]) {
+        if (Array.isArray(cleaned[key])) cleaned[key] = writableRichText(cleaned[key]);
+      }
+      if (typeKey === "table_row") cleaned.cells = cleaned.cells.map(writableRichText);
+      // Present on read, refused on create.
+      if (typeKey === "table") delete cleaned.merged_cells;
+      if (cleaned.icon?.type === "file") delete cleaned.icon;
       const nested = (b as any)._children as Block[] | undefined;
       if (nested && nested.length > 0) {
         cleaned.children = sanitizeForCreate(nested);
+      } else if (typeKey === "column") {
+        cleaned.children = [];
       }
       out.push({ object: "block", type: typeKey, [typeKey]: cleaned });
     }
@@ -549,7 +635,7 @@ export async function pageDuplicateCommand(ctx: { args: string[] }): Promise<str
   const children = sanitizeForCreate(sourceBlocks);
   if (droppedBlocks > 0) {
     process.stderr.write(
-      `notionctl: skipped ${droppedBlocks} block(s) in duplicate — types like child_page, synced_block, column_list cannot be recreated via the API.\n`,
+      `notionctl: skipped ${droppedBlocks} block(s) in duplicate — types like child_page and synced_block cannot be copied via the API.\n`,
     );
   }
   if (skippedUploadedFiles > 0) {
@@ -557,28 +643,16 @@ export async function pageDuplicateCommand(ctx: { args: string[] }): Promise<str
       `notionctl: skipped ${skippedUploadedFiles} uploaded-file block(s) in duplicate — Notion-hosted files cannot be referenced from a new page via signed URL; re-upload manually in the copy if needed.\n`,
     );
   }
-  const firstChunk = children.slice(0, 100);
-  const overflow = children.slice(100);
+  const { first: firstChunk, rest: overflow } = splitForCreate(children);
 
-  // Build properties — for DB rows, copy all writable properties from source
-  const READ_ONLY_TYPES = new Set(["formula", "rollup", "created_time", "created_by", "last_edited_time", "last_edited_by", "unique_id"]);
   let properties: Record<string, unknown>;
   if (parentKey === "database_id") {
     properties = {};
     for (const [name, value] of Object.entries(sourcePage.properties)) {
-      const prop = value as { type?: string };
-      if (prop.type && !READ_ONLY_TYPES.has(prop.type)) {
-        properties[name] = value;
-      }
+      const writable = writableProperty(value as PropertyValue);
+      if (writable !== undefined) properties[writeKey(name, value as PropertyValue)] = writable;
     }
-    // Always override the title property with newTitle (includes "(copy)" suffix by default)
-    for (const [name, value] of Object.entries(properties)) {
-      const prop = value as { type?: string };
-      if (prop.type === "title") {
-        properties[name] = { title: [{ type: "text", text: { content: newTitle, link: null } }] };
-        break;
-      }
-    }
+    if (sourceName) properties[sourceName.key] = { title: [{ type: "text", text: { content: newTitle, link: null } }] };
   } else {
     properties = {
       title: [{ type: "text", text: { content: newTitle, link: null } }],
@@ -619,24 +693,77 @@ export async function pageDuplicateCommand(ctx: { args: string[] }): Promise<str
   return renderJson({ id: created.id, url: created.url, copiedFrom: sourceId });
 }
 
+interface PageParent {
+  type?: string;
+  page_id?: string;
+  database_id?: string;
+  block_id?: string;
+}
+
+/** Climb out of the toggle or column a sub-page sits in to the page around it. */
+async function containingPage(parent: PageParent): Promise<PageParent> {
+  let current = parent;
+  while (current.block_id && !current.page_id && !current.database_id) {
+    current = (await notionRequest<{ parent: PageParent }>("GET", `/blocks/${current.block_id}`)).parent;
+  }
+  return current;
+}
+
+interface PropertyValue {
+  id?: string;
+  type?: string;
+  [key: string]: unknown;
+}
+
+const WRITABLE_PROPERTY_TYPES = new Set([
+  "title", "rich_text", "number", "select", "status", "multi_select", "date", "checkbox",
+  "url", "email", "phone_number", "people", "files", "relation",
+]);
+
+/** A row's property value in the shape Notion accepts, or undefined to omit it. */
+function writableProperty(prop: PropertyValue): Record<string, unknown> | undefined {
+  const type = prop.type;
+  if (!type || !WRITABLE_PROPERTY_TYPES.has(type)) return undefined;
+  const value = prop[type];
+  if (!Array.isArray(value)) return { [type]: value };
+  const items = value as Array<{ type: string; id?: string }>;
+  if (type === "people" || type === "relation") return { [type]: items.map(({ id }) => ({ id })) };
+  if (type === "rich_text" || type === "title") return { [type]: writableRichText(items) };
+  if (type === "files") {
+    const external = items.filter((f) => f.type === "external");
+    if (external.length < items.length) {
+      process.stderr.write(
+        `notionctl: skipped ${items.length - external.length} uploaded file(s) in a property — Notion-hosted files cannot be referenced from a new page.\n`,
+      );
+    }
+    return { files: external };
+  }
+  return { [type]: items };
+}
+
 export async function pageMoveCommand(ctx: { args: string[] }): Promise<string> {
   const { flags, positional } = parseFlags(ctx.args);
   if (positional.length === 0) {
     throw new NotionCliError(
       ErrorCode.USAGE,
-      "Usage: notionctl page move <page-id> --to <new-parent-page-id>",
+      "Usage: notionctl page move <page-id> --to <new-parent-id>",
     );
   }
   rejectExtraPositionals(positional, 1);
   const id = resolvePageId(positional[0]!);
   const to = flags.get("to");
   if (!to) {
-    throw new NotionCliError(ErrorCode.USAGE, "page move requires --to <new-parent-page-id>");
+    throw new NotionCliError(ErrorCode.USAGE, "page move requires --to <new-parent-id>");
   }
   const toId = resolvePageId(to);
 
   const parentKey = await detectParentKey(toId);
-  const body = { parent: { [parentKey]: toId } };
+  // Unlike page creation, a move into a database has to name its data source.
+  const body = {
+    parent: parentKey === "database_id"
+      ? { type: "data_source_id", data_source_id: (await resolveDatabase(toId)).dataSourceId }
+      : { type: "page_id", page_id: toId },
+  };
 
   if (getBooleanFlag(flags, "dry-run")) {
     return renderJson({ action: "page move", pageId: id, body });
@@ -670,7 +797,7 @@ export async function pageOpenCommand(ctx: { args: string[] }): Promise<string> 
   // The character class matters as much as the host: on Windows the opener runs
   // through `cmd /c start`, which splits on `&` and friends, so anything outside
   // the set a Notion URL actually uses is refused rather than passed along.
-  if (!/^https:\/\/(www\.)?notion\.so\/[A-Za-z0-9\-._~/?#[\]@!$'()*+,;=%:]*$/.test(url)) {
+  if (!/^https:\/\/(?:(?:www|app)\.)?notion\.(?:so|com)\/[A-Za-z0-9\-._~/?#[\]@!$'()*+,;=%:]*$/.test(url)) {
     throw new NotionCliError(ErrorCode.GENERIC, `Refusing to open non-Notion URL: ${url}`);
   }
 
@@ -780,18 +907,26 @@ function replaceInTextRunGroup(
   }
   pushSlice(cursor, flat.length);
 
-  const newRuns: RichRun[] = [];
+  // Join what came from the same run again. Left as separate pieces, two per
+  // match, a block with 51 matches went over Notion's limit of 100 runs.
+  const joined: Segment[] = [];
   for (const seg of segments) {
-    if (seg.content.length === 0) continue;
-    const orig = runs[seg.runIdx]!;
-    newRuns.push({
-      type: "text",
-      text: { content: seg.content, link: orig.text?.link ?? null },
-      annotations: orig.annotations,
-      plain_text: seg.content,
-      href: orig.href ?? null,
-    });
+    const prev = joined[joined.length - 1];
+    if (prev?.runIdx === seg.runIdx) prev.content += seg.content;
+    else joined.push({ ...seg });
   }
+  const newRuns = joined
+    .filter((seg) => seg.content.length > 0)
+    .flatMap((seg) => {
+      const orig = runs[seg.runIdx]!;
+      return splitLongText(seg.content).map((content) => ({
+        type: "text",
+        text: { content, link: orig.text?.link ?? null },
+        annotations: orig.annotations,
+        plain_text: content,
+        href: orig.href ?? null,
+      }));
+    });
   return { newRuns, count: matches.length };
 }
 
@@ -801,6 +936,7 @@ const RICH_TEXT_BLOCK_TYPES: Record<string, string> = {
   heading_1: "heading_1",
   heading_2: "heading_2",
   heading_3: "heading_3",
+  heading_4: "heading_4",
   bulleted_list_item: "bulleted_list_item",
   numbered_list_item: "numbered_list_item",
   to_do: "to_do",
@@ -824,6 +960,7 @@ export async function pageFindReplaceCommand(ctx: { args: string[] }): Promise<s
   if (!findStr) throw new NotionCliError(ErrorCode.USAGE, "Missing --find <text>");
   if (replaceStr === undefined) throw new NotionCliError(ErrorCode.USAGE, "Missing --replace <text>");
 
+  const dryRun = getBooleanFlag(flags, "dry-run");
   let matchCount = 0;
   let blockCount = 0;
 
@@ -835,30 +972,33 @@ export async function pageFindReplaceCommand(ctx: { args: string[] }): Promise<s
     () => notionRequest<{ properties: Record<string, unknown> }>("GET", `/pages/${id}`),
     `Page ${id}`,
   );
-  let titleKey: string | null = null;
-  let titleRuns: RichRun[] | undefined;
-  for (const [name, value] of Object.entries(page.properties)) {
-    const prop = value as { type?: string; title?: RichRun[] };
-    if (prop.type === "title" && Array.isArray(prop.title)) {
-      titleKey = name;
-      titleRuns = prop.title;
-      break;
+  const blocks = await fetchBlockTree(id);
+
+  /** A failure here leaves earlier replacements in place, so say how many. */
+  const write = async (path: string, body: unknown): Promise<void> => {
+    if (dryRun) return;
+    try {
+      await notionRequest("PATCH", path, body);
+    } catch (err) {
+      const done = blockCount + (titleUpdated ? 1 : 0);
+      if (done === 0 || !(err instanceof NotionCliError)) throw err;
+      throw new NotionCliError(
+        err.code,
+        `${err.message} — stopped part-way: ${titleUpdated ? "the title and " : ""}${blockCount} block(s) were already changed.`,
+        { suggestions: err.suggestions, cause: err },
+      );
     }
-  }
-  if (titleRuns && titleRuns.length > 0 && titleKey) {
-    const { newRuns, count } = replaceInRichText(titleRuns, findStr, replaceStr);
+  };
+
+  const title = titleOf(page.properties);
+  if (title) {
+    const { newRuns, count } = replaceInRichText(title.runs, findStr, replaceStr);
     if (count > 0) {
+      await write(`/pages/${id}`, { properties: { [title.key]: { title: writableRichText(newRuns) } } });
       matchCount += count;
       titleUpdated = true;
-      if (!getBooleanFlag(flags, "dry-run")) {
-        await notionRequest("PATCH", `/pages/${id}`, {
-          properties: { [titleKey]: { title: newRuns } },
-        });
-      }
     }
   }
-
-  const blocks = await fetchBlockTree(id);
 
   const processBlocks = async (blks: Block[]): Promise<void> => {
     for (const block of blks) {
@@ -874,13 +1014,9 @@ export async function pageFindReplaceCommand(ctx: { args: string[] }): Promise<s
 
       const { newRuns, count } = replaceInRichText(richText, findStr, replaceStr);
       if (count > 0) {
+        await write(`/blocks/${block.id}`, { [typeKey]: { rich_text: writableRichText(newRuns) } });
         matchCount += count;
         blockCount++;
-        if (!getBooleanFlag(flags, "dry-run")) {
-          await notionRequest("PATCH", `/blocks/${block.id}`, {
-            [typeKey]: { rich_text: newRuns },
-          });
-        }
       }
 
       // Recurse into nested children
@@ -898,7 +1034,7 @@ export async function pageFindReplaceCommand(ctx: { args: string[] }): Promise<s
     matchCount,
     blocksModified: blockCount,
     titleUpdated,
-    dryRun: getBooleanFlag(flags, "dry-run"),
+    dryRun,
   });
 }
 
@@ -985,7 +1121,9 @@ export function extractSyncTitle(
   const lines = body.split("\n");
   let i = 0;
   while (i < lines.length && lines[i]!.trim().length === 0) i++;
-  const h1 = i < lines.length ? /^# (.+)$/.exec(lines[i]!) : null;
+  // trimEnd() also takes the \r of a CRLF file, which `.` does not match: such
+  // a file never had a title, and its page was created as "Untitled".
+  const h1 = i < lines.length ? /^# (.+)$/.exec(lines[i]!.trimEnd()) : null;
   if (h1) {
     const title = h1[1]!.trim();
     const syncBody = [...lines.slice(0, i), ...lines.slice(i + 1)].join("\n").trimStart();
@@ -1011,10 +1149,12 @@ export function extractSyncTitle(
  * collide, so the open only fails for reasons worth failing on.
  */
 async function atomicWriteFile(path: string, content: string): Promise<void> {
+  const { mode } = await stat(path);
   const tmp = `${path}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
   const fh = await open(tmp, "wx");
   try {
     await fh.writeFile(content, "utf8");
+    await fh.chmod(mode & 0o777);
   } catch (err) {
     // Leaving a half-written temp behind is litter next to the user's file.
     await fh.close();
@@ -1063,6 +1203,9 @@ export async function pageSyncCommand(ctx: { args: string[] }): Promise<string> 
   if (file !== cwd && !file.startsWith(cwdPrefix)) {
     throw new NotionCliError(ErrorCode.USAGE, `Refusing to sync file outside working directory: ${file}`);
   }
+  // Written to in place of `file`: renaming over a symlink replaced it with a
+  // copy, leaving the real file without the notion_id.
+  let target = file;
   // Resolve symlinks so a symlink inside the working directory cannot be used
   // to redirect sync state into a file outside the working directory.
   try {
@@ -1075,12 +1218,16 @@ export async function pageSyncCommand(ctx: { args: string[] }): Promise<string> 
         `Refusing to sync file outside working directory (resolved target ${realFile} escapes ${realCwd}).`,
       );
     }
+    target = realFile;
   } catch (err) {
     if (err instanceof NotionCliError) throw err;
     // ENOENT is fine — the file may not exist yet on first sync.
   }
   const source = await readFileText(file, "sync file");
-  const { data: frontmatter, body, malformed } = extractFrontmatter(source);
+  const { data: frontmatter, body: rawBody, malformed, raw } = extractFrontmatter(source);
+  // Blank lines above the text do not survive being put under front-matter, so
+  // hashing them made an untouched file look edited on the very next sync.
+  const body = rawBody.replace(/^[\r\n]+/, "");
   // Falling through here would read as "no front-matter", classify as CREATE,
   // and make a second page while the original keeps the id nobody can now find.
   // No --force override: there is no safe reading of a broken block.
@@ -1112,6 +1259,7 @@ export async function pageSyncCommand(ctx: { args: string[] }): Promise<string> 
   }
 
   // Fetch remote page metadata for drift detection when notion_id exists
+  let remotePage: PageObject | undefined;
   let remoteEditedAt: string | undefined;
   let validatedNotionId: string | undefined;
   let remoteFetchFailed = false;
@@ -1119,10 +1267,7 @@ export async function pageSyncCommand(ctx: { args: string[] }): Promise<string> 
   if (typeof frontmatter.notion_id === "string" && frontmatter.notion_id) {
     validatedNotionId = resolvePageId(frontmatter.notion_id);
     try {
-      const remotePage = await notionRequest<{ last_edited_time: string }>(
-        "GET",
-        `/pages/${validatedNotionId}`,
-      );
+      remotePage = await notionRequest<PageObject>("GET", `/pages/${validatedNotionId}`);
       remoteEditedAt = remotePage.last_edited_time;
     } catch (err) {
       remoteFetchFailed = true;
@@ -1202,40 +1347,42 @@ export async function pageSyncCommand(ctx: { args: string[] }): Promise<string> 
     const titleProp = parentKey === "database_id"
       ? { title: { title: [{ type: "text", text: { content: title, link: null } }] } }
       : { title: [{ type: "text", text: { content: title, link: null } }] };
-    const blocks = markdownToBlocks(syncBody);
-    const firstChunk = blocks.slice(0, 100);
-    const overflow = blocks.slice(100);
-    const created = await notionRequest<{ id: string; url: string }>("POST", "/pages", {
-      parent: { [parentKey]: parentId },
-      properties: titleProp,
-      children: firstChunk,
-    });
+    const { first, rest: overflow } = splitForCreate(markdownToBlocks(syncBody));
+    const created = await fetchWith404Hint(
+      () => notionRequest<{ id: string; url: string }>("POST", "/pages", {
+        parent: { [parentKey]: parentId },
+        properties: titleProp,
+        children: first,
+      }),
+      `Parent ${parentId}`,
+    );
     // Record the new page id before writing the remaining blocks. If the
     // overflow append then fails, the file still points at the page that was
     // created, so the next sync classifies as CHANGED and updates it — rather
     // than seeing no notion_id, re-entering CREATE, and minting a duplicate
     // page on every retry. The hash is deliberately left unset until the whole
     // body has landed, so a partial write can never look UNCHANGED.
-    frontmatter.notion_id = created.id;
     if (overflow.length > 0) {
       // Drop any hash carried over from a previous sync of this file. It
       // describes content on a *different* page, and leaving it would let the
       // next run classify the new, still-incomplete page as UNCHANGED and
       // never finish writing the overflow.
-      delete frontmatter.notion_hash;
-      delete frontmatter.notion_synced_at;
-      await atomicWriteFile(file, reinsertFrontmatter(frontmatter, body));
+      await atomicWriteFile(target, updateSyncKeys(raw, { notion_id: created.id }, body));
       await appendBlocksChunked(created.id, overflow);
     }
-    frontmatter.notion_hash = computeContentHash(body);
-    frontmatter.notion_synced_at = await remoteSyncedAt(created.id);
-    await atomicWriteFile(file, reinsertFrontmatter(frontmatter, body));
+    await atomicWriteFile(target, updateSyncKeys(raw, {
+      notion_id: created.id,
+      notion_hash: computeContentHash(body),
+      notion_synced_at: await remoteSyncedAt(created.id),
+    }, body));
     return renderJson({ file, state, createdId: created.id });
   }
 
   if (state === SyncState.CHANGED || state === SyncState.DRIFT) {
     const pageId = validatedNotionId!;
-    const { title, syncBody, explicit: titleExplicit } = extractSyncTitle(frontmatter, body);
+    const { title, syncBody, explicit: titleExplicit } = remotePage
+      ? replacementTitle(remotePage, frontmatter, body)
+      : extractSyncTitle(frontmatter, body);
     let existing: { results: Block[] };
     try {
       existing = await notionRequest<{ results: Block[] }>("GET", `/blocks/${pageId}/children`);
@@ -1251,7 +1398,6 @@ export async function pageSyncCommand(ctx: { args: string[] }): Promise<string> 
     }
     const newBlocks = markdownToBlocks(syncBody);
     assertReplacementNotEmpty("page sync", existing.results, newBlocks, flags);
-    warnAboutDestructiveReplace("page sync", existing.results);
     // Only PATCH the title when the file explicitly specifies one (via
     // frontmatter `title:` or a leading `# H1`). Otherwise, a DB row or
     // regular page keeps its existing name — otherwise files without a
@@ -1261,18 +1407,15 @@ export async function pageSyncCommand(ctx: { args: string[] }): Promise<string> 
         properties: { title: { title: [{ type: "text", text: { content: title, link: null } }] } },
       });
     }
-    // Append before delete — see pageUpdateCommand. A failure partway through
-    // must not leave the user's page empty.
-    await appendBlocksChunked(pageId, newBlocks);
-    const keptSyncRefs = existing.results.filter(isLiveReference);
-    warnAboutPreservedReferences("page sync", keptSyncRefs);
-    for (const b of existing.results) {
-      if (isLiveReference(b)) continue;   // deleting this trashes the sub-page
-      await notionRequest("DELETE", `/blocks/${b.id}`);
-    }
-    frontmatter.notion_hash = computeContentHash(body);
-    frontmatter.notion_synced_at = await remoteSyncedAt(pageId);
-    await atomicWriteFile(file, reinsertFrontmatter(frontmatter, body));
+    await replaceContent(
+      "page sync", pageId, existing.results, newBlocks,
+      "Run page sync again with --force to finish: it replaces everything on the page. Without --force it reports drift, because this run already changed the page.",
+    );
+    await atomicWriteFile(target, updateSyncKeys(raw, {
+      notion_id: String(frontmatter.notion_id),
+      notion_hash: computeContentHash(body),
+      notion_synced_at: await remoteSyncedAt(pageId),
+    }, body));
     return renderJson({ file, state, updatedId: pageId });
   }
 

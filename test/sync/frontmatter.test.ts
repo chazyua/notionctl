@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { extractFrontmatter, frontmatterBody, reinsertFrontmatter } from "../../src/sync/frontmatter.js";
+import { extractFrontmatter, frontmatterBody, updateSyncKeys } from "../../src/sync/frontmatter.js";
 
 describe("extractFrontmatter", () => {
   it("extracts YAML delimited by triple-dashes", () => {
@@ -32,24 +32,19 @@ describe("extractFrontmatter", () => {
   });
 });
 
-describe("reinsertFrontmatter", () => {
-  it("prepends front-matter to body", () => {
-    const out = reinsertFrontmatter({ title: "Hello" }, "# Body");
-    assert.equal(out, "---\ntitle: Hello\n---\n\n# Body");
+describe("updateSyncKeys", () => {
+  it("adds front-matter to a file without any", () => {
+    assert.equal(updateSyncKeys(undefined, { notion_id: "a" }, "Body\n"), "---\nnotion_id: a\n---\n\nBody\n");
   });
 
-  it("empty front-matter omits the delimiters", () => {
-    assert.equal(reinsertFrontmatter({}, "# Body"), "# Body");
-  });
-
-  it("round-trips through extract", () => {
-    const input = { title: "Hello", count: 3, tags: ["a", "b"] };
-    const reinserted = reinsertFrontmatter(input, "Body");
-    const { data } = extractFrontmatter(reinserted);
-    assert.deepEqual(data, input);
+  it("replaces, adds and removes only its own keys", () => {
+    const raw = "a: 1.10 # why\nnotion_hash: old\nnotion_id: x\nb: [1,  2]";
+    assert.equal(
+      updateSyncKeys(raw, { notion_id: "y", notion_synced_at: "t" }, "Body"),
+      "---\na: 1.10 # why\nnotion_id: y\nb: [1,  2]\nnotion_synced_at: t\n---\n\nBody",
+    );
   });
 });
-
 
 describe("extractFrontmatter — malformed blocks are distinguishable", () => {
   it("reports a block whose delimiters are present but whose YAML is invalid", () => {
@@ -125,7 +120,7 @@ describe("extractFrontmatter — malformed blocks are distinguishable", () => {
   });
 
   it("every shape our own writer produces is recognised", () => {
-    const written = reinsertFrontmatter({ notion_id: "abc", notion_hash: "sha256:x" }, "Body\n");
+    const written = updateSyncKeys(undefined, { notion_id: "abc", notion_hash: "sha256:x" }, "Body\n");
     assert.equal(extractFrontmatter(written).data.notion_id, "abc");
   });
 

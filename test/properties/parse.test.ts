@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { parseProperty, parsePropertyFlag } from "../../src/properties/parse.js";
+import { parseProperty, parsePropertyFlag, splitList } from "../../src/properties/parse.js";
 import type { PropertySchema } from "../../src/properties/parse.js";
 
 const schema: Record<string, PropertySchema> = {
@@ -443,4 +443,47 @@ describe("clearing a files property", () => {
       /requires url: or file: prefix/,
     );
   });
+});
+
+describe("values Notion refuses in the form --prop used to send", () => {
+  it("splits text over 2000 characters into several runs", () => {
+    const long = "a".repeat(4500);
+    for (const key of ["Title", "Description"]) {
+      const [runs] = Object.values(parseProperty(schema, key, long)) as Array<Array<{ text: { content: string } }>>;
+      assert.deepEqual(runs!.map((r) => r.text.content.length), [2000, 2000, 500]);
+    }
+  });
+
+  it("clears url, email and phone with null", () => {
+    assert.deepEqual(parseProperty(schema, "Website", ""), { url: null });
+    assert.deepEqual(parseProperty(schema, "Email", '""'), { email: null });
+    assert.deepEqual(parseProperty(schema, "Phone", ""), { phone_number: null });
+  });
+
+  it("takes several files, and commas inside their URLs", () => {
+    assert.deepEqual(parseProperty(schema, "Attachment", 'url:https://e.com/a,b.png, url:"https://e.com/c.pdf"'), {
+      files: [
+        { name: "a,b.png", external: { url: "https://e.com/a,b.png" } },
+        { name: "c.pdf", external: { url: "https://e.com/c.pdf" } },
+      ],
+    });
+  });
+});
+
+describe("splitList", () => {
+  const cases: Array<[string, string[]]> = [
+    ["Bob's, Ann's", ["Bob's", "Ann's"]],
+    ['5" pipe, 6" pipe', ['5" pipe', '6" pipe']],
+    ['"a, b", c', ["a, b", "c"]],
+    ["'a, b' , c", ["a, b", "c"]],
+    ['"say \\"hi\\", now", c', ['say "hi", now', "c"]],
+    ["\"'90s\", x", ["'90s", "x"]],
+    ["a,, b,", ["a", "b"]],
+    ['"unclosed, b', ['"unclosed', "b"]],
+    ["C:\\dir, b", ["C:\\dir", "b"]],
+    ["", []],
+  ];
+  for (const [raw, items] of cases) {
+    it(JSON.stringify(raw), () => assert.deepEqual(splitList(raw), items));
+  }
 });

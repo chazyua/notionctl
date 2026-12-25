@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { writeFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseFlags, resolvePageId, getBooleanFlag, readFileText, parseJsonObject, rejectExtraPositionals, readStdinBounded } from "../../src/commands/shared.js";
+import { parseFlags, resolvePageId, resolveBlockId, rejectUnknownFlags, getBooleanFlag, readFileText, parseJsonObject, rejectExtraPositionals, readStdinBounded } from "../../src/commands/shared.js";
 import { PassThrough } from "node:stream";
 import { NotionCliError, ErrorCode } from "../../src/errors.js";
 
@@ -414,4 +414,34 @@ describe("parseFlags end-of-options", () => {
     assert.deepEqual(positional, ["a", "--not-a-flag", "b"]);
     assert.equal(flags.size, 0);
   });
+});
+
+describe("resolveBlockId", () => {
+  const page = "1".repeat(32);
+  const block = "2".repeat(32);
+  const uuid = (c: string): string => [8, 4, 4, 4, 12].map((n) => c.repeat(n)).join("-");
+
+  it("takes the block a copied link points at", () => {
+    assert.equal(resolveBlockId(`https://app.notion.com/p/Title-${page}?pvs=4#${block}`), uuid("2"));
+    assert.equal(resolveBlockId(`https://www.notion.so/ws/Title-${page}#${uuid("2")}`), uuid("2"));
+  });
+  it("falls back to the page or a bare id", () => {
+    assert.equal(resolveBlockId(`https://app.notion.com/p/${page}`), uuid("1"));
+    assert.equal(resolveBlockId(block), uuid("2"));
+  });
+});
+
+describe("rejectUnknownFlags", () => {
+  it("names the flag and lists the ones the command has", () => {
+    assert.throws(() => rejectUnknownFlags("db query", ["id", "--filters", "Status=Done"]), (err: NotionCliError) => {
+      assert.match(err.message, /Unknown flag for 'db query': --filters/);
+      assert.match(err.suggestions.join(), /--filter,/);
+      return true;
+    });
+  });
+  it("accepts a command's own, repeated and global flags", () => {
+    rejectUnknownFlags("db query", ["id", "--filter", "A=1", "--filter", "B=2", "--sort", "A", "--format", "json", "--quiet"]);
+    rejectUnknownFlags("page delete", ["id", "--yes", "--dry-run"]);
+  });
+  it("does not read flags after --", () => rejectUnknownFlags("search", ["--", "--filters"]));
 });

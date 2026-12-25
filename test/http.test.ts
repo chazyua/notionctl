@@ -1,6 +1,6 @@
 import { describe, it, before, after, mock } from "node:test";
 import assert from "node:assert/strict";
-import { notionRequest, appendBlocksChunked, setTokenProvider, resetForTesting, isNonIdempotent, notionUploadFile } from "../src/http.js";
+import { notionRequest, appendBlocksChunked, splitForCreate, setTokenProvider, resetForTesting, isNonIdempotent, notionUploadFile } from "../src/http.js";
 import { NotionCliError, ErrorCode } from "../src/errors.js";
 import { AuthSource } from "../src/auth.js";
 
@@ -679,5 +679,92 @@ describe("exchangeOAuthCode respects timeout", () => {
     await exchangeOAuthCode("cid", "csecret", "code123", "http://localhost:9876/callback");
     assert.ok(capturedSignal, "AbortSignal must be passed to fetch");
     assert.equal(capturedSignal!.aborted, false, "signal should not be aborted on success");
+  });
+});
+
+describe("http.ts pagination — cursors go where the request reads them", () => {
+  const page = (id: string, next: string | null): Response => new Response(
+    JSON.stringify({ object: "list", results: [{ id }], has_more: next !== null, next_cursor: next }),
+    { status: 200, headers: { "content-type": "application/json" } },
+  );
+  const run = async (method: "GET" | "POST" | "PATCH", path: string, body?: unknown) => {
+    const originalFetch = globalThis.fetch;
+    const calls: Array<{ query: URLSearchParams; body: string | undefined }> = [];
+    setTokenProvider(async () => ({ token: "ntn_t", source: AuthSource.ENV }));
+    globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
+      calls.push({ query: new URL(String(url)).searchParams, body: init?.body as string | undefined });
+      return calls.length === 1 ? page("a", "c2") : page("b", null);
+    }) as typeof fetch;
+    try {
+      const { results } = await notionRequest<{ results: Array<{ id: string }> }>(method, path, body);
+      return { ids: results.map((r) => r.id), calls };
+    } finally {
+      globalThis.fetch = originalFetch;
+      resetForTesting();
+    }
+  };
+
+  it("a POST without a body still sends the cursor", async () => {
+    const { ids, calls } = await run("POST", "/data_sources/x/query");
+    assert.deepEqual(ids, ["a", "b"]);
+    assert.equal(calls[1]!.body, '{"start_cursor":"c2"}');
+  });
+
+  it("replaces a start_cursor the caller passed", async () => {
+    const { calls } = await run("GET", "/users?start_cursor=c1&page_size=2");
+    assert.deepEqual(calls[1]!.query.getAll("start_cursor"), ["c2"]);
+    assert.equal(calls[1]!.query.get("page_size"), "2");
+  });
+
+  it("never repeats a write to follow a cursor", async () => {
+    const { calls } = await run("PATCH", "/blocks/x/children", { children: [] });
+    assert.equal(calls.length, 1);
+  });
+});
+
+describe("splitForCreate", () => {
+  const p = (content = "x", children: unknown[] = []): Record<string, any> =>
+    ({ type: "paragraph", paragraph: { rich_text: [{ type: "text", text: { content } }], ...(children.length ? { children } : {}) } });
+
+  it("holds back everything from the first block that needs finishing", () => {
+    const wide = p("wide", Array.from({ length: 101 }, () => p()));
+    const { first, rest } = splitForCreate([p("a"), wide, p("b")]);
+    assert.deepEqual([first.length, rest.length], [1, 2]);
+  });
+
+  it("stays under the request size limit", () => {
+    const big = Array.from({ length: 100 }, () => p("日".repeat(2000)));
+    const { first, rest } = splitForCreate(big);
+    assert.equal(first.length + rest.length, 100);
+    assert.ok(rest.length > 0);
+    assert.ok(Buffer.byteLength(JSON.stringify(first)) < 500_000);
+  });
+});
+
+describe("errors that say what to do", () => {
+  const failing = async (respond: () => Promise<Response>): Promise<NotionCliError> => {
+    const originalFetch = globalThis.fetch;
+    setTokenProvider(async () => ({ token: "ntn_t", source: AuthSource.ENV }));
+    globalThis.fetch = respond as typeof fetch;
+    try {
+      await notionRequest("PATCH", "/blocks/x/children", {});
+    } catch (err) {
+      return err as NotionCliError;
+    } finally {
+      globalThis.fetch = originalFetch;
+      resetForTesting();
+    }
+    throw new Error("expected a failure");
+  };
+
+  it("a rejected token points to auth set", async () => {
+    const err = await failing(async () => new Response('{"message":"API token is invalid."}', { status: 401, headers: { "content-type": "application/json" } }));
+    assert.equal(err.code, ErrorCode.AUTH_INVALID);
+    assert.match(err.suggestions.join(), /auth set/);
+  });
+
+  it("a network failure names its cause", async () => {
+    const err = await failing(async () => { throw new TypeError("fetch failed", { cause: new Error("getaddrinfo ENOTFOUND api.notion.com") }); });
+    assert.match(err.message, /ENOTFOUND/);
   });
 });

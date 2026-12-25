@@ -850,7 +850,7 @@ describe("parseSimpleFilter — operator edge cases", () => {
     const s = schema({ Tags: { type: "multi_select" } });
     assert.throws(
       () => parseSimpleFilter("Tags= ", s),
-      /at least one value/,
+      /needs a value/,
     );
   });
 

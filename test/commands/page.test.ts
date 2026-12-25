@@ -7,8 +7,8 @@ import {
   replaceInRichText,
   pageGetCommand,
   pageUpdateCommand,
-  isLiveReference,
 } from "../../src/commands/page.js";
+import { isLiveReference } from "../../src/blocks.js";
 import { fetchWith404Hint, parseFlags } from "../../src/commands/shared.js";
 import { setTokenProvider, resetForTesting } from "../../src/http.js";
 import { AuthSource } from "../../src/auth.js";
@@ -222,9 +222,7 @@ describe("replaceInRichText — cross-run find-replace", () => {
     const runs = [makeRun("bold tar", bold), makeRun("get", plain)];
     const { newRuns } = replaceInRichText(runs, "target", "XYZ");
     // The replacement 'XYZ' should carry bold (start-of-match annotations)
-    const xyz = newRuns.find((r) => r.plain_text === "XYZ");
-    assert.ok(xyz);
-    assert.equal((xyz as any).annotations.bold, true);
+    assert.deepEqual(newRuns.map((r) => [r.plain_text, (r as any).annotations.bold]), [["bold XYZ", true]]);
   });
 
   it("returns unchanged runs when no match", () => {

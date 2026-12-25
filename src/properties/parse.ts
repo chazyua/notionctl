@@ -16,6 +16,7 @@
  */
 
 import { NotionCliError, ErrorCode } from "../errors.js";
+import { splitLongText } from "../markdown/index.js";
 
 export type PropertyType =
   | "title"
@@ -45,6 +46,15 @@ export interface PropertySchema {
   type: PropertyType;
   name?: string;
   id?: string;
+}
+
+/**
+ * The key to write a property under. Notion looks keys up by id before name,
+ * and every title column has the id `title` — so a text column that is *named*
+ * "title" has to go by its id, or the write renames the row instead.
+ */
+export function writeKey(name: string, prop: { type?: string; id?: string } | undefined): string {
+  return name === "title" && prop?.type !== "title" && prop?.id ? prop.id : name;
 }
 
 export interface FlagPair {
@@ -106,14 +116,14 @@ export function parseProperty(
   }
 
   const value = stripQuotes(rawValue);
-  // List types keep the raw value: parseList understands quoting, and stripping
+  // List types keep the raw value: splitList understands quoting, and stripping
   // an outer pair first turned `"Bug, Regression"` into two options.
 
   switch (propSchema.type) {
     case "title":
-      return { title: [{ type: "text", text: { content: value, link: null } }] };
+      return { title: textRuns(value) };
     case "rich_text":
-      return { rich_text: [{ type: "text", text: { content: value, link: null } }] };
+      return { rich_text: textRuns(value) };
     case "number": {
       // Empty value clears the property, same contract as select/status/date.
       // Number("") is 0, so without this an attempt to clear a number silently
@@ -162,12 +172,13 @@ export function parseProperty(
     }
     case "checkbox":
       return { checkbox: parseCheckboxValue(key, value) };
+    // Notion refuses "" for these three; null is what clears them.
     case "url":
-      return { url: value };
+      return { url: value || null };
     case "email":
-      return { email: value };
+      return { email: value || null };
     case "phone_number":
-      return { phone_number: value };
+      return { phone_number: value || null };
     case "people": {
       // Brackets are optional, as for multi_select — an unbracketed
       // `user:a,user:b` used to be swallowed into one malformed id.
@@ -179,22 +190,8 @@ export function parseProperty(
       // Without this there was no way to detach a file through --prop at all:
       // the prefix check below rejected the empty value as malformed.
       if (value.length === 0) return { files: [] };
-      const prefix = /^(url|file):/.exec(value);
-      if (!prefix) {
-        throw new NotionCliError(
-          ErrorCode.INVALID_PROPERTY,
-          `Property '${key}' (files) requires url: or file: prefix, got: ${value}`,
-        );
-      }
-      if (prefix[1] === "url") {
-        const url = stripQuotes(value.slice(4));
-        const name = url.split("/").pop() || "file";
-        return { files: [{ name, external: { url } }] };
-      }
-      throw new NotionCliError(
-        ErrorCode.INVALID_PROPERTY,
-        "Local file upload (file: prefix) is deferred to V2. Use url: for now.",
-      );
+      // A comma is legal inside a URL, so only one that starts another item splits.
+      return { files: value.split(/,\s*(?=(?:url|file):)/).map((item) => parseFileRef(item, key)) };
     }
     case "relation": {
       const items = parseList(rawValue);
@@ -206,6 +203,28 @@ export function parseProperty(
         `Property type '${propSchema.type}' is read-only; cannot set`,
       );
   }
+}
+
+function textRuns(value: string): unknown[] {
+  return splitLongText(value).map((content) => ({ type: "text", text: { content, link: null } }));
+}
+
+function parseFileRef(item: string, propKey: string): unknown {
+  const prefix = /^(url|file):/.exec(item);
+  if (!prefix) {
+    throw new NotionCliError(
+      ErrorCode.INVALID_PROPERTY,
+      `Property '${propKey}' (files) requires url: or file: prefix, got: ${item}`,
+    );
+  }
+  if (prefix[1] === "file") {
+    throw new NotionCliError(
+      ErrorCode.INVALID_PROPERTY,
+      "Local file upload (file: prefix) is deferred to V2. Use url: for now.",
+    );
+  }
+  const url = stripQuotes(item.slice(4).trim());
+  return { name: url.split("/").pop() || "file", external: { url } };
 }
 
 function resolvePersonRef(ref: string, propKey: string): { id: string } {
@@ -239,30 +258,30 @@ function resolveRelationRef(ref: string, propKey: string): { id: string } {
 }
 
 function parseList(raw: string): string[] {
-  let inner = raw.trim();
-  if (inner.startsWith("[") && inner.endsWith("]")) {
-    inner = inner.slice(1, -1);
-  }
+  const inner = raw.trim();
+  return splitList(inner.startsWith("[") && inner.endsWith("]") ? inner.slice(1, -1) : inner);
+}
+
+/** An item quoted from its first character to the comma after it. */
+const QUOTED_ITEM_RE = /\s*(["'])((?:\\.|(?!\1)[^\\])*)\1\s*(?:,|$)/y;
+
+/**
+ * Split a comma-separated list whose items may be quoted, as in
+ * `"Bug, Regression", Docs`. A quote anywhere else is text: treating every
+ * apostrophe as an opening quote turned `Bob's, Ann's` into one item, `Bobs, Anns`.
+ */
+export function splitList(raw: string): string[] {
   const items: string[] = [];
-  let current = "";
-  let inQuote = false;
-  let quoteChar = "";
-  for (let i = 0; i < inner.length; i++) {
-    const c = inner[i]!;
-    if (inQuote) {
-      if (c === quoteChar && inner[i - 1] !== "\\") inQuote = false;
-      else current += c;
-      continue;
-    }
-    if (c === '"' || c === "'") { inQuote = true; quoteChar = c; continue; }
-    if (c === ",") {
-      if (current.trim().length > 0) items.push(current.trim());
-      current = "";
-      continue;
-    }
-    current += c;
+  let i = 0;
+  while (i < raw.length) {
+    QUOTED_ITEM_RE.lastIndex = i;
+    const quoted = QUOTED_ITEM_RE.exec(raw);
+    const comma = raw.indexOf(",", i);
+    const end = comma === -1 ? raw.length : comma;
+    const item = unescapeQuotes(quoted ? quoted[2]! : raw.slice(i, end)).trim();
+    if (item.length > 0) items.push(item);
+    i = quoted ? QUOTED_ITEM_RE.lastIndex : end + 1;
   }
-  if (current.trim().length > 0) items.push(current.trim());
   return items;
 }
 
@@ -285,7 +304,7 @@ function parseCheckboxValue(key: string, raw: string): boolean {
  * a single quoted value; stripping the outer pair there turned two items into
  * one — the exact misparse the list handling exists to prevent.
  */
-function stripQuotes(s: string): string {
+export function stripQuotes(s: string): string {
   const q = s[0];
   if ((q !== '"' && q !== "'") || s.length < 2 || s[s.length - 1] !== q) return unescapeQuotes(s);
   for (let i = 1; i < s.length - 1; i++) {
